@@ -1,0 +1,9 @@
+#!/bin/bash
+# Restore the seed state: empty the port's DATA_DIR (the port reloads SEED_DIR when it finds
+# it empty) and, where the legacy system is installed, put back its seed data files.
+set -euo pipefail
+rm -rf /case/data && mkdir -p /case/data && chmod 1777 /case/data
+if [ -d /opt/legacy/seed ]; then
+  rm -rf /opt/legacy/data /opt/legacy/spool
+  cp -a /opt/legacy/seed /opt/legacy/data
+fi

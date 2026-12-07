@@ -1,0 +1,9 @@
+#!/bin/bash
+# Stand-in for the CUPS lpr command that ACAS calls to print a report
+# ("lpr ... -P <spooler> prt-1"). It keeps each print job as a numbered
+# text file in $ACAS_SPOOL (default /opt/legacy/spool) instead of printing.
+spool=${ACAS_SPOOL:-/opt/legacy/spool}
+mkdir -p "$spool"
+file=${!#}
+n=$(ls "$spool" | wc -l)
+cp "$file" "$spool/$(printf '%04d' $((n + 1)))-$(basename "$file").txt"

@@ -1,0 +1,3257 @@
+{
+ "analysis.dat": {
+  "view": "berkeley_db_state",
+  "source": "decoded by Parity",
+  "tables": {
+   "analysis": {
+    "fields": [
+     {
+      "at": 0,
+      "fields": [
+       {
+        "at": 0,
+        "name": "pa_system",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 1,
+        "fields": [
+         {
+          "at": 0,
+          "name": "pa_first",
+          "size": 1,
+          "type": "x(1)"
+         },
+         {
+          "at": 1,
+          "name": "pa_second",
+          "size": 1,
+          "type": "x(1)"
+         }
+        ],
+        "name": "pa_group",
+        "size": 2
+       }
+      ],
+      "name": "pa_code",
+      "size": 3
+     },
+     {
+      "at": 3,
+      "name": "pa_gl",
+      "size": 6,
+      "type": "9(6)"
+     },
+     {
+      "at": 9,
+      "name": "pa_desc",
+      "size": 24,
+      "type": "x(24)"
+     },
+     {
+      "at": 33,
+      "name": "pa_print",
+      "size": 3,
+      "type": "x(3)"
+     }
+    ],
+    "key": [
+     "pa_system",
+     "pa_first",
+     "pa_second"
+    ]
+   }
+  }
+ },
+ "batch.dat": {
+  "view": "berkeley_db_state",
+  "source": "decoded by Parity",
+  "tables": {
+   "batch": {
+    "fields": [
+     {
+      "at": 0,
+      "fields": [
+       {
+        "at": 0,
+        "name": "ledger",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 1,
+        "name": "batch_nos",
+        "size": 5,
+        "type": "9(5)"
+       }
+      ],
+      "name": "batch_key",
+      "size": 6
+     },
+     {
+      "at": 6,
+      "name": "items",
+      "size": 2,
+      "type": "9(2)"
+     },
+     {
+      "at": 8,
+      "name": "batch_status",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 9,
+      "name": "cleared_status",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 10,
+      "name": "bcycle",
+      "size": 2,
+      "type": "9(2)"
+     },
+     {
+      "at": 12,
+      "fields": [
+       {
+        "at": 0,
+        "name": "entered",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 4,
+        "name": "proofed",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 8,
+        "name": "posted",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 12,
+        "name": "stored",
+        "size": 4,
+        "type": "binary-long"
+       }
+      ],
+      "name": "dates",
+      "size": 16
+     },
+     {
+      "at": 28,
+      "fields": [
+       {
+        "at": 0,
+        "name": "input_gross",
+        "size": 6,
+        "type": "9(9)v9(2) comp-3"
+       },
+       {
+        "at": 6,
+        "name": "input_vat",
+        "size": 6,
+        "type": "9(9)v9(2) comp-3"
+       },
+       {
+        "at": 12,
+        "name": "actual_gross",
+        "size": 6,
+        "type": "9(9)v9(2) comp-3"
+       },
+       {
+        "at": 18,
+        "name": "actual_vat",
+        "size": 6,
+        "type": "9(9)v9(2) comp-3"
+       }
+      ],
+      "name": "amounts",
+      "size": 24
+     },
+     {
+      "at": 52,
+      "name": "description",
+      "size": 24,
+      "type": "x(24)"
+     },
+     {
+      "at": 76,
+      "fields": [
+       {
+        "at": 0,
+        "name": "bdefault",
+        "size": 2,
+        "type": "9(2)"
+       },
+       {
+        "at": 2,
+        "name": "convention",
+        "size": 2,
+        "type": "x(2)"
+       },
+       {
+        "at": 4,
+        "name": "batch_def_ac",
+        "size": 6,
+        "type": "9(6)"
+       },
+       {
+        "at": 10,
+        "name": "batch_def_pc",
+        "size": 2,
+        "type": "9(2)"
+       },
+       {
+        "at": 12,
+        "name": "batch_def_code",
+        "size": 2,
+        "type": "x(2)"
+       },
+       {
+        "at": 14,
+        "name": "batch_def_vat",
+        "size": 1,
+        "type": "x(1)"
+       }
+      ],
+      "name": "posting_data",
+      "size": 15
+     },
+     {
+      "at": 91,
+      "name": "batch_start",
+      "size": 5,
+      "type": "9(5)"
+     }
+    ],
+    "key": [
+     "ledger",
+     "batch_nos"
+    ]
+   }
+  }
+ },
+ "delivery.dat": {
+  "view": "berkeley_db_state",
+  "source": "copybooks/fddel.cob delivery-record (no delivery record in the seed to decode)",
+  "tables": {
+   "delivery": {
+    "fields": [
+     {
+      "at": 0,
+      "name": "deliv_key",
+      "size": 8,
+      "fields": [
+       {
+        "at": 0,
+        "name": "deliv_key_type",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 1,
+        "name": "deliv_sales_key",
+        "size": 7,
+        "fields": [
+         {
+          "at": 0,
+          "name": "deliv_purchase_key",
+          "size": 7,
+          "type": "x(7)"
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "at": 8,
+      "name": "deliv_name",
+      "size": 30,
+      "type": "x(30)"
+     },
+     {
+      "at": 38,
+      "name": "deliv_address",
+      "size": 96,
+      "fields": [
+       {
+        "at": 0,
+        "name": "deliv_addr1",
+        "size": 48,
+        "type": "x(48)"
+       },
+       {
+        "at": 48,
+        "name": "deliv_addr2",
+        "size": 48,
+        "type": "x(48)"
+       }
+      ]
+     }
+    ],
+    "key": [
+     "deliv_key_type",
+     "deliv_purchase_key"
+    ]
+   }
+  }
+ },
+ "invoice.dat": {
+  "view": "berkeley_db_state",
+  "source": "sales/fdinv2.cob invoice-header and invoice-line as Parity decodes them (record file); sl910 writes 134-byte headers of the 137-byte layout, so ih_cr is cut and ih_day_book_flag, ih_update absent: not columns",
+  "tables": {
+   "invoice_header": {
+    "fields": [
+     {
+      "at": 0,
+      "name": "ih_prime",
+      "size": 42,
+      "fields": [
+       {
+        "at": 0,
+        "name": "ih_invoice",
+        "size": 8,
+        "type": "9(8)"
+       },
+       {
+        "at": 8,
+        "name": "ih_letter",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 9,
+        "name": "ih_test",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 10,
+        "name": "ih_customer",
+        "size": 7,
+        "fields": [
+         {
+          "at": 0,
+          "name": "ih_nos",
+          "size": 6,
+          "type": "x(6)"
+         },
+         {
+          "at": 6,
+          "name": "ih_check",
+          "size": 1,
+          "type": "9(1)"
+         }
+        ]
+       },
+       {
+        "at": 17,
+        "name": "ih_date",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 21,
+        "name": "ih_order",
+        "size": 10,
+        "type": "x(10)"
+       },
+       {
+        "at": 31,
+        "name": "ih_type",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 32,
+        "name": "ih_ref",
+        "size": 10,
+        "type": "x(10)"
+       }
+      ]
+     },
+     {
+      "at": 42,
+      "name": "ih_sub_prime",
+      "size": 92,
+      "fields": [
+       {
+        "at": 0,
+        "name": "ih_description",
+        "size": 32,
+        "type": "x(32)"
+       },
+       {
+        "at": 32,
+        "name": "ih_fig",
+        "size": 40,
+        "fields": [
+         {
+          "at": 0,
+          "name": "ih_p_c",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 5,
+          "name": "ih_net",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 10,
+          "name": "ih_extra",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 15,
+          "name": "ih_carriage",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 20,
+          "name": "ih_vat",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 25,
+          "name": "ih_discount",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 30,
+          "name": "ih_e_vat",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 35,
+          "name": "ih_c_vat",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         }
+        ]
+       },
+       {
+        "at": 72,
+        "name": "ih_status",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 73,
+        "name": "ih_status_p",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 74,
+        "name": "ih_status_l",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 75,
+        "name": "ih_status_c",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 76,
+        "name": "ih_status_a",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 77,
+        "name": "ih_status_i",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 78,
+        "name": "ih_lines",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 79,
+        "name": "ih_deduct_days",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 80,
+        "name": "ih_deduct_amt",
+        "size": 2,
+        "type": "9(3)v9(2) comp"
+       },
+       {
+        "at": 82,
+        "name": "ih_deduct_vat",
+        "size": 2,
+        "type": "9(3)v9(2) comp"
+       },
+       {
+        "at": 84,
+        "name": "ih_days",
+        "size": 1,
+        "type": "binary-char"
+       }
+      ]
+     }
+    ],
+    "key": [
+     "ih_invoice",
+     "ih_letter",
+     "ih_test"
+    ],
+    "when": "ih_invoice",
+    "except": [
+     "ih_cr"
+    ]
+   },
+   "invoice_line": {
+    "fields": [
+     {
+      "at": 0,
+      "name": "il_invoice",
+      "size": 8,
+      "type": "9(8)"
+     },
+     {
+      "at": 8,
+      "name": "il_letter",
+      "size": 1,
+      "type": "x(1)"
+     },
+     {
+      "at": 9,
+      "name": "il_line",
+      "size": 1,
+      "type": "binary-char"
+     },
+     {
+      "at": 10,
+      "name": "il_product",
+      "size": 13,
+      "type": "x(13)"
+     },
+     {
+      "at": 23,
+      "name": "il_pa",
+      "size": 2,
+      "type": "x(2)"
+     },
+     {
+      "at": 25,
+      "name": "il_qty",
+      "size": 2,
+      "type": "binary-short"
+     },
+     {
+      "at": 27,
+      "name": "il_type",
+      "size": 1,
+      "type": "x(1)"
+     },
+     {
+      "at": 28,
+      "name": "il_description",
+      "size": 32,
+      "type": "x(32)"
+     },
+     {
+      "at": 60,
+      "name": "il_net",
+      "size": 5,
+      "type": "s9(7)v9(2) comp-3"
+     },
+     {
+      "at": 65,
+      "name": "il_unit",
+      "size": 5,
+      "type": "s9(7)v9(2) comp-3"
+     },
+     {
+      "at": 70,
+      "name": "il_discount",
+      "size": 2,
+      "type": "9(2)v9(2) comp"
+     },
+     {
+      "at": 72,
+      "name": "il_vat",
+      "size": 5,
+      "type": "s9(7)v9(2) comp-3"
+     },
+     {
+      "at": 77,
+      "name": "il_vat_code",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 78,
+      "name": "il_update",
+      "size": 1,
+      "type": "x(1)"
+     }
+    ],
+    "key": [
+     "il_invoice",
+     "il_letter",
+     "il_line"
+    ],
+    "when": "il_invoice"
+   }
+  }
+ },
+ "openitm2.dat": {
+  "view": "cobol_record_file_state",
+  "organization": "sequential",
+  "source": "sales/wsoi.cob oi-header (record file), as openitm3.dat",
+  "tables": {
+   "openitm2": {
+    "fields": [
+     {
+      "at": 0,
+      "fields": [
+       {
+        "at": 0,
+        "fields": [
+         {
+          "at": 0,
+          "name": "oi_nos",
+          "size": 6,
+          "type": "x(6)"
+         },
+         {
+          "at": 6,
+          "name": "oi_check",
+          "size": 1,
+          "type": "9(1)"
+         }
+        ],
+        "name": "oi_customer",
+        "size": 7
+       },
+       {
+        "at": 7,
+        "name": "oi_invoice",
+        "size": 4,
+        "type": "binary-long"
+       }
+      ],
+      "name": "oi_key",
+      "size": 11
+     },
+     {
+      "at": 11,
+      "fields": [
+       {
+        "at": 0,
+        "name": "oi_date",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 4,
+        "fields": [
+         {
+          "at": 0,
+          "name": "oi_b_nos",
+          "size": 4,
+          "type": "9(5) comp"
+         },
+         {
+          "at": 4,
+          "name": "oi_b_item",
+          "size": 2,
+          "type": "9(3) comp"
+         }
+        ],
+        "name": "oi_batch",
+        "size": 6
+       },
+       {
+        "at": 10,
+        "name": "oi_type",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 11,
+        "name": "oi_description",
+        "size": 25,
+        "type": "x(25)"
+       },
+       {
+        "at": 36,
+        "name": "oi_hold_flag",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 37,
+        "name": "oi_unapl",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 38,
+        "fields": [
+         {
+          "at": 0,
+          "name": "oi_p_c",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 5,
+          "name": "oi_net",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 10,
+          "name": "oi_extra",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 15,
+          "name": "oi_carriage",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 20,
+          "name": "oi_vat",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 25,
+          "name": "oi_discount",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 30,
+          "name": "oi_e_vat",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 35,
+          "name": "oi_c_vat",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 40,
+          "name": "oi_paid",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         }
+        ],
+        "name": "filler_38",
+        "size": 45
+       },
+       {
+        "at": 83,
+        "name": "oi_status",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 84,
+        "name": "oi_deduct_days",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 85,
+        "name": "oi_deduct_amt",
+        "size": 4,
+        "type": "s9(3)v9(2) comp"
+       },
+       {
+        "at": 89,
+        "name": "oi_deduct_vat",
+        "size": 4,
+        "type": "s9(3)v9(2) comp"
+       },
+       {
+        "at": 93,
+        "name": "oi_days",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 94,
+        "name": "oi_cr",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 98,
+        "name": "oi_applied",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 99,
+        "name": "oi_date_cleared",
+        "size": 4,
+        "type": "binary-long"
+       }
+      ],
+      "name": "filler_11",
+      "size": 103
+     }
+    ],
+    "key": [
+     "ordinal"
+    ]
+   }
+  }
+ },
+ "openitm3.dat": {
+  "view": "berkeley_db_state",
+  "source": "decoded by Parity (record file: sales/wsoi.cob oi-header)",
+  "tables": {
+   "openitm3": {
+    "fields": [
+     {
+      "at": 0,
+      "fields": [
+       {
+        "at": 0,
+        "fields": [
+         {
+          "at": 0,
+          "name": "oi_nos",
+          "size": 6,
+          "type": "x(6)"
+         },
+         {
+          "at": 6,
+          "name": "oi_check",
+          "size": 1,
+          "type": "9(1)"
+         }
+        ],
+        "name": "oi_customer",
+        "size": 7
+       },
+       {
+        "at": 7,
+        "name": "oi_invoice",
+        "size": 4,
+        "type": "binary-long"
+       }
+      ],
+      "name": "oi_key",
+      "size": 11
+     },
+     {
+      "at": 11,
+      "fields": [
+       {
+        "at": 0,
+        "name": "oi_date",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 4,
+        "fields": [
+         {
+          "at": 0,
+          "name": "oi_b_nos",
+          "size": 4,
+          "type": "9(5) comp"
+         },
+         {
+          "at": 4,
+          "name": "oi_b_item",
+          "size": 2,
+          "type": "9(3) comp"
+         }
+        ],
+        "name": "oi_batch",
+        "size": 6
+       },
+       {
+        "at": 10,
+        "name": "oi_type",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 11,
+        "name": "oi_description",
+        "size": 25,
+        "type": "x(25)"
+       },
+       {
+        "at": 36,
+        "name": "oi_hold_flag",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 37,
+        "name": "oi_unapl",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 38,
+        "fields": [
+         {
+          "at": 0,
+          "name": "oi_p_c",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 5,
+          "name": "oi_net",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 10,
+          "name": "oi_extra",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 15,
+          "name": "oi_carriage",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 20,
+          "name": "oi_vat",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 25,
+          "name": "oi_discount",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 30,
+          "name": "oi_e_vat",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 35,
+          "name": "oi_c_vat",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         },
+         {
+          "at": 40,
+          "name": "oi_paid",
+          "size": 5,
+          "type": "s9(7)v9(2) comp-3"
+         }
+        ],
+        "name": "filler_38",
+        "size": 45
+       },
+       {
+        "at": 83,
+        "name": "oi_status",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 84,
+        "name": "oi_deduct_days",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 85,
+        "name": "oi_deduct_amt",
+        "size": 4,
+        "type": "s9(3)v9(2) comp"
+       },
+       {
+        "at": 89,
+        "name": "oi_deduct_vat",
+        "size": 4,
+        "type": "s9(3)v9(2) comp"
+       },
+       {
+        "at": 93,
+        "name": "oi_days",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 94,
+        "name": "oi_cr",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 98,
+        "name": "oi_applied",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 99,
+        "name": "oi_date_cleared",
+        "size": 4,
+        "type": "binary-long"
+       }
+      ],
+      "name": "filler_11",
+      "size": 103
+     }
+    ],
+    "key": [
+     "oi_nos",
+     "oi_check",
+     "oi_invoice"
+    ]
+   }
+  }
+ },
+ "posting.dat": {
+  "view": "cobol_record_file_state",
+  "source": "decoded by Parity",
+  "tables": {
+   "posting": {
+    "fields": [
+     {
+      "at": 0,
+      "fields": [
+       {
+        "at": 0,
+        "name": "batch",
+        "size": 5,
+        "type": "9(5)"
+       },
+       {
+        "at": 5,
+        "name": "post_number",
+        "size": 5,
+        "type": "9(5)"
+       }
+      ],
+      "name": "post_key",
+      "size": 10
+     },
+     {
+      "at": 10,
+      "name": "post_code",
+      "size": 2,
+      "type": "x(2)"
+     },
+     {
+      "at": 12,
+      "name": "post_date",
+      "size": 8,
+      "type": "x(8)"
+     },
+     {
+      "at": 20,
+      "name": "post_dr",
+      "size": 6,
+      "type": "9(6)"
+     },
+     {
+      "at": 26,
+      "name": "dr_pc",
+      "size": 2,
+      "type": "9(2)"
+     },
+     {
+      "at": 28,
+      "name": "post_cr",
+      "size": 6,
+      "type": "9(6)"
+     },
+     {
+      "at": 34,
+      "name": "cr_pc",
+      "size": 2,
+      "type": "9(2)"
+     },
+     {
+      "at": 36,
+      "name": "post_amount",
+      "size": 10,
+      "type": "s9(8)v9(2)"
+     },
+     {
+      "at": 46,
+      "name": "post_legend",
+      "size": 32,
+      "type": "x(32)"
+     },
+     {
+      "at": 78,
+      "name": "vat_ac",
+      "size": 6,
+      "type": "9(6)"
+     },
+     {
+      "at": 84,
+      "name": "vat_pc",
+      "size": 2,
+      "type": "9(2)"
+     },
+     {
+      "at": 86,
+      "name": "post_vat_side",
+      "size": 2,
+      "type": "x(2)"
+     },
+     {
+      "at": 88,
+      "name": "vat_amount",
+      "size": 10,
+      "type": "s9(8)v9(2)"
+     }
+    ],
+    "key": [
+     "slot"
+    ]
+   }
+  },
+  "organization": "relative"
+ },
+ "purchled.dat": {
+  "view": "berkeley_db_state",
+  "source": "decoded by Parity (record file: copybooks/fdpl.cob Purch-Record)",
+  "tables": {
+   "purchled": {
+    "fields": [
+     {
+      "at": 0,
+      "name": "purch_key",
+      "size": 7,
+      "type": "x(7)"
+     },
+     {
+      "at": 7,
+      "name": "purch_status",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 8,
+      "name": "purch_notes_tag",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 9,
+      "name": "purch_name",
+      "size": 30,
+      "type": "x(30)"
+     },
+     {
+      "at": 39,
+      "fields": [
+       {
+        "at": 0,
+        "name": "purch_addr1",
+        "size": 48,
+        "type": "x(48)"
+       },
+       {
+        "at": 48,
+        "name": "purch_addr2",
+        "size": 48,
+        "type": "x(48)"
+       }
+      ],
+      "name": "purch_address",
+      "size": 96
+     },
+     {
+      "at": 135,
+      "name": "purch_phone",
+      "size": 13,
+      "type": "x(13)"
+     },
+     {
+      "at": 148,
+      "name": "purch_ext",
+      "size": 4,
+      "type": "x(4)"
+     },
+     {
+      "at": 152,
+      "name": "purch_fax",
+      "size": 13,
+      "type": "x(13)"
+     },
+     {
+      "at": 165,
+      "name": "purch_email",
+      "size": 30,
+      "type": "x(30)"
+     },
+     {
+      "at": 195,
+      "name": "purch_discount",
+      "size": 2,
+      "type": "9(2)v9(2) comp"
+     },
+     {
+      "at": 197,
+      "name": "purch_credit",
+      "size": 1,
+      "type": "binary-char"
+     },
+     {
+      "at": 198,
+      "name": "purch_sortcode",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 202,
+      "name": "purch_accountno",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 206,
+      "name": "purch_limit",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 210,
+      "name": "purch_activety",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 214,
+      "name": "purch_last_inv",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 218,
+      "name": "purch_last_pay",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 222,
+      "name": "purch_average",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 226,
+      "name": "purch_create_date",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 230,
+      "name": "purch_pay_activety",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 234,
+      "name": "purch_pay_average",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 238,
+      "name": "purch_pay_worst",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 242,
+      "name": "purch_current",
+      "size": 6,
+      "type": "s9(8)v9(2) comp-3"
+     },
+     {
+      "at": 248,
+      "name": "purch_last",
+      "size": 6,
+      "type": "s9(8)v9(2) comp-3"
+     },
+     {
+      "at": 254,
+      "fields": [
+       {
+        "at": 0,
+        "name": "turnover_q1",
+        "size": 6,
+        "type": "s9(8)v9(2) comp-3"
+       },
+       {
+        "at": 6,
+        "name": "turnover_q2",
+        "size": 6,
+        "type": "s9(8)v9(2) comp-3"
+       },
+       {
+        "at": 12,
+        "name": "turnover_q3",
+        "size": 6,
+        "type": "s9(8)v9(2) comp-3"
+       },
+       {
+        "at": 18,
+        "name": "turnover_q4",
+        "size": 6,
+        "type": "s9(8)v9(2) comp-3"
+       }
+      ],
+      "name": "quarters",
+      "size": 24
+     },
+     {
+      "at": 278,
+      "name": "purch_unapplied",
+      "size": 6,
+      "type": "s9(8)v9(2) comp-3"
+     },
+     {
+      "at": 284,
+      "name": "filler_284",
+      "size": 16,
+      "type": "x(16)"
+     }
+    ],
+    "key": [
+     "purch_key"
+    ]
+   }
+  }
+ },
+ "salesled.dat": {
+  "view": "berkeley_db_state",
+  "source": "decoded by Parity",
+  "tables": {
+   "salesled": {
+    "fields": [
+     {
+      "at": 0,
+      "name": "sales_key",
+      "size": 7,
+      "type": "x(7)"
+     },
+     {
+      "at": 7,
+      "name": "sales_name",
+      "size": 30,
+      "type": "x(30)"
+     },
+     {
+      "at": 37,
+      "fields": [
+       {
+        "at": 0,
+        "name": "sales_addr1",
+        "size": 48,
+        "type": "x(48)"
+       },
+       {
+        "at": 48,
+        "name": "sales_addr2",
+        "size": 48,
+        "type": "x(48)"
+       }
+      ],
+      "name": "sales_address",
+      "size": 96
+     },
+     {
+      "at": 133,
+      "name": "sales_phone",
+      "size": 13,
+      "type": "x(13)"
+     },
+     {
+      "at": 146,
+      "name": "sales_ext",
+      "size": 4,
+      "type": "x(4)"
+     },
+     {
+      "at": 150,
+      "name": "sales_email",
+      "size": 30,
+      "type": "x(30)"
+     },
+     {
+      "at": 180,
+      "name": "sales_fax",
+      "size": 13,
+      "type": "x(13)"
+     },
+     {
+      "at": 193,
+      "name": "sales_status",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 194,
+      "name": "sales_late",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 195,
+      "name": "sales_dunning",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 196,
+      "name": "email_invoice",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 197,
+      "name": "email_statement",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 198,
+      "name": "email_letters",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 199,
+      "name": "delivery_tag",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 200,
+      "name": "notes_tag",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 201,
+      "name": "filler_201",
+      "size": 3,
+      "type": "x(3)"
+     },
+     {
+      "at": 204,
+      "name": "sales_credit",
+      "size": 2,
+      "type": "9(2)"
+     },
+     {
+      "at": 206,
+      "name": "sales_discount",
+      "size": 2,
+      "type": "9(2)v9(2) comp"
+     },
+     {
+      "at": 208,
+      "name": "sales_late_min",
+      "size": 2,
+      "type": "binary-short"
+     },
+     {
+      "at": 210,
+      "name": "sales_late_max",
+      "size": 2,
+      "type": "binary-short"
+     },
+     {
+      "at": 212,
+      "name": "sales_limit",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 216,
+      "name": "sales_activety",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 220,
+      "name": "sales_last_inv",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 224,
+      "name": "sales_last_pay",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 228,
+      "name": "sales_average",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 232,
+      "name": "sales_pay_activety",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 236,
+      "name": "sales_pay_average",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 240,
+      "name": "sales_pay_worst",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 244,
+      "name": "sales_create_date",
+      "size": 4,
+      "type": "binary-long"
+     },
+     {
+      "at": 248,
+      "name": "sales_current",
+      "size": 6,
+      "type": "s9(8)v9(2) comp-3"
+     },
+     {
+      "at": 254,
+      "name": "sales_last",
+      "size": 6,
+      "type": "s9(8)v9(2) comp-3"
+     },
+     {
+      "at": 260,
+      "fields": [
+       {
+        "at": 0,
+        "name": "turnover_q1",
+        "size": 6,
+        "type": "s9(8)v9(2) comp-3"
+       },
+       {
+        "at": 6,
+        "name": "turnover_q2",
+        "size": 6,
+        "type": "s9(8)v9(2) comp-3"
+       },
+       {
+        "at": 12,
+        "name": "turnover_q3",
+        "size": 6,
+        "type": "s9(8)v9(2) comp-3"
+       },
+       {
+        "at": 18,
+        "name": "turnover_q4",
+        "size": 6,
+        "type": "s9(8)v9(2) comp-3"
+       }
+      ],
+      "name": "quarters",
+      "size": 24
+     },
+     {
+      "at": 284,
+      "name": "sales_unapplied",
+      "size": 6,
+      "type": "s9(8)v9(2) comp-3"
+     },
+     {
+      "at": 290,
+      "name": "filler_290",
+      "size": 10,
+      "type": "x(10)"
+     }
+    ],
+    "key": [
+     "sales_key"
+    ]
+   }
+  }
+ },
+ "staudit.dat": {
+  "view": "cobol_record_file_state",
+  "source": "decoded by Parity",
+  "tables": {
+   "staudit": {
+    "fields": [
+     {
+      "at": 0,
+      "name": "audit_type",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 1,
+      "name": "audit_invoice_po",
+      "size": 8,
+      "type": "9(8)"
+     },
+     {
+      "at": 9,
+      "name": "audit_cr_for_invoice",
+      "size": 8,
+      "type": "9(8)"
+     },
+     {
+      "at": 17,
+      "name": "audit_stock_key",
+      "size": 13,
+      "type": "x(13)"
+     },
+     {
+      "at": 30,
+      "name": "audit_desc",
+      "size": 32,
+      "type": "x(32)"
+     },
+     {
+      "at": 62,
+      "name": "audit_process_date",
+      "size": 10,
+      "type": "x(10)"
+     },
+     {
+      "at": 72,
+      "name": "audit_reverse_transaction",
+      "size": 1,
+      "type": "9(1)"
+     },
+     {
+      "at": 73,
+      "name": "audit_transaction_qty",
+      "size": 6,
+      "type": "s9(6)"
+     },
+     {
+      "at": 79,
+      "name": "audit_unit_cost",
+      "size": 10,
+      "type": "s9(6)v9(4)"
+     },
+     {
+      "at": 89,
+      "name": "audit_stock_value_change",
+      "size": 10,
+      "type": "s9(8)v9(2)"
+     },
+     {
+      "at": 99,
+      "name": "audit_no",
+      "size": 5,
+      "type": "9(5)"
+     }
+    ],
+    "key": [
+     "ordinal"
+    ]
+   }
+  },
+  "organization": "sequential"
+ },
+ "stockctl.dat": {
+  "view": "berkeley_db_state",
+  "source": "decoded by Parity",
+  "tables": {
+   "stockctl": {
+    "fields": [
+     {
+      "at": 0,
+      "name": "stock_key",
+      "size": 13,
+      "type": "x(13)"
+     },
+     {
+      "at": 13,
+      "name": "stock_abrev_key",
+      "size": 7,
+      "type": "x(7)"
+     },
+     {
+      "at": 20,
+      "fields": [
+       {
+        "at": 0,
+        "name": "stock_supplier_p1",
+        "size": 7,
+        "type": "x(7)"
+       },
+       {
+        "at": 7,
+        "name": "stock_supplier_p2",
+        "size": 7,
+        "type": "x(7)"
+       },
+       {
+        "at": 14,
+        "name": "stock_supplier_p3",
+        "size": 7,
+        "type": "x(7)"
+       }
+      ],
+      "name": "stock_suppliers_group",
+      "size": 21
+     },
+     {
+      "at": 41,
+      "name": "stock_desc",
+      "size": 32,
+      "type": "x(32)"
+     },
+     {
+      "at": 73,
+      "name": "stock_construct_item",
+      "size": 13,
+      "type": "x(13)"
+     },
+     {
+      "at": 86,
+      "name": "stock_location",
+      "size": 10,
+      "type": "x(10)"
+     },
+     {
+      "at": 96,
+      "fields": [
+       {
+        "at": 0,
+        "name": "stock_pa_system",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 1,
+        "fields": [
+         {
+          "at": 0,
+          "name": "stock_pa_first",
+          "size": 1,
+          "type": "x(1)"
+         },
+         {
+          "at": 1,
+          "name": "stock_pa_second",
+          "size": 1,
+          "type": "x(1)"
+         }
+        ],
+        "name": "stock_pa_group",
+        "size": 2
+       }
+      ],
+      "name": "stock_pa_code",
+      "size": 3
+     },
+     {
+      "at": 99,
+      "fields": [
+       {
+        "at": 0,
+        "name": "stock_sa_system",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 1,
+        "fields": [
+         {
+          "at": 0,
+          "name": "stock_sa_first",
+          "size": 1,
+          "type": "x(1)"
+         },
+         {
+          "at": 1,
+          "name": "stock_sa_second",
+          "size": 1,
+          "type": "x(1)"
+         }
+        ],
+        "name": "stock_sa_group",
+        "size": 2
+       }
+      ],
+      "name": "stock_sa_code",
+      "size": 3
+     },
+     {
+      "at": 102,
+      "name": "stock_services_flag",
+      "size": 1,
+      "type": "x(1)"
+     },
+     {
+      "at": 103,
+      "name": "stock_last_actual_cost",
+      "size": 5,
+      "type": "9(7)v9(2) comp-3"
+     },
+     {
+      "at": 108,
+      "name": "filler_108",
+      "size": 8,
+      "type": "x(8)"
+     },
+     {
+      "at": 116,
+      "name": "stock_construct_bundle",
+      "size": 4,
+      "type": "s9(6) comp"
+     },
+     {
+      "at": 120,
+      "name": "stock_under_construction",
+      "size": 4,
+      "type": "s9(6) comp"
+     },
+     {
+      "at": 124,
+      "name": "stock_work_in_progress",
+      "size": 4,
+      "type": "s9(6) comp"
+     },
+     {
+      "at": 128,
+      "name": "stock_reorder_pnt",
+      "size": 4,
+      "type": "s9(6) comp"
+     },
+     {
+      "at": 132,
+      "name": "stock_std_reorder",
+      "size": 4,
+      "type": "s9(6) comp"
+     },
+     {
+      "at": 136,
+      "name": "stock_back_ordered",
+      "size": 4,
+      "type": "s9(6) comp"
+     },
+     {
+      "at": 140,
+      "name": "stock_on_order",
+      "size": 4,
+      "type": "s9(6) comp"
+     },
+     {
+      "at": 144,
+      "name": "stock_held",
+      "size": 4,
+      "type": "s9(6) comp"
+     },
+     {
+      "at": 148,
+      "name": "stock_pre_sales",
+      "size": 4,
+      "type": "s9(6) comp"
+     },
+     {
+      "at": 152,
+      "name": "stock_retail",
+      "size": 5,
+      "type": "9(7)v9(2) comp-3"
+     },
+     {
+      "at": 157,
+      "name": "stock_cost",
+      "size": 6,
+      "type": "9(7)v9(4) comp-3"
+     },
+     {
+      "at": 163,
+      "name": "stock_value",
+      "size": 6,
+      "type": "9(9)v9(2) comp-3"
+     },
+     {
+      "at": 169,
+      "name": "stock_order_due",
+      "size": 4,
+      "type": "9(8) comp"
+     },
+     {
+      "at": 173,
+      "name": "stock_order_date",
+      "size": 4,
+      "type": "9(8) comp"
+     },
+     {
+      "at": 177,
+      "fields": [
+       {
+        "at": 0,
+        "name": "stock_adds",
+        "size": 4,
+        "type": "9(8) comp"
+       },
+       {
+        "at": 4,
+        "name": "stock_deducts",
+        "size": 4,
+        "type": "9(8) comp"
+       },
+       {
+        "at": 8,
+        "name": "stock_wip_adds",
+        "size": 4,
+        "type": "9(8) comp"
+       },
+       {
+        "at": 12,
+        "name": "stock_wip_deds",
+        "size": 4,
+        "type": "9(8) comp"
+       }
+      ],
+      "name": "stock_mthly_running_totals",
+      "size": 16
+     },
+     {
+      "at": 193,
+      "fields": [
+       {
+        "at": 0,
+        "fields": [
+         {
+          "at": 0,
+          "name": "stock_td_adds",
+          "size": 4,
+          "type": "9(8) comp"
+         },
+         {
+          "at": 4,
+          "name": "stock_td_deds",
+          "size": 4,
+          "type": "9(8) comp"
+         },
+         {
+          "at": 8,
+          "name": "stock_td_wip_adds",
+          "size": 4,
+          "type": "9(8) comp"
+         },
+         {
+          "at": 12,
+          "name": "stock_td_wip_deds",
+          "size": 4,
+          "type": "9(8) comp"
+         }
+        ],
+        "name": "stock_history_data",
+        "occurs": 12,
+        "size": 16
+       }
+      ],
+      "name": "stock_history",
+      "size": 192
+     },
+     {
+      "at": 385,
+      "name": "filler_385",
+      "size": 15,
+      "type": "x(15)"
+     }
+    ],
+    "key": [
+     "stock_key"
+    ]
+   }
+  }
+ },
+ "system.dat": {
+  "view": "cobol_record_file_state",
+  "source": "decoded by Parity, a layout per slot (record file): wssystem System-Record, wsdflt Default-Record, wsfinal Final-Record, wssys4 System-Record-4 (fields of slots 2-4 read from their decoded records)",
+  "tables": {
+   "system": {
+    "fields": [
+     {
+      "at": 0,
+      "fields": [
+       {
+        "at": 0,
+        "name": "system_record_version_prime",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 1,
+        "name": "system_record_version_secondary",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 2,
+        "fields": [
+         {
+          "at": 0,
+          "name": "vat_rate_1",
+          "size": 2,
+          "type": "9(2)v9(2) comp"
+         },
+         {
+          "at": 2,
+          "name": "vat_rate_2",
+          "size": 2,
+          "type": "9(2)v9(2) comp"
+         },
+         {
+          "at": 4,
+          "name": "vat_rate_3",
+          "size": 2,
+          "type": "9(2)v9(2) comp"
+         },
+         {
+          "at": 6,
+          "name": "vat_rate_4",
+          "size": 2,
+          "type": "9(2)v9(2) comp"
+         },
+         {
+          "at": 8,
+          "name": "vat_rate_5",
+          "size": 2,
+          "type": "9(2)v9(2) comp"
+         }
+        ],
+        "name": "vat_rates",
+        "size": 10
+       },
+       {
+        "at": 12,
+        "name": "cyclea",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 13,
+        "name": "period",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 14,
+        "name": "page_lines",
+        "size": 1,
+        "type": "binary-char unsigned"
+       },
+       {
+        "at": 15,
+        "name": "next_invoice",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 19,
+        "name": "run_date",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 23,
+        "name": "start_date",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 27,
+        "name": "end_date",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 31,
+        "fields": [
+         {
+          "at": 0,
+          "name": "usera",
+          "size": 32,
+          "type": "x(32)"
+         }
+        ],
+        "name": "suser",
+        "size": 32
+       },
+       {
+        "at": 63,
+        "name": "user_code",
+        "size": 32,
+        "type": "x(32)"
+       },
+       {
+        "at": 95,
+        "name": "address_1",
+        "size": 24,
+        "type": "x(24)"
+       },
+       {
+        "at": 119,
+        "name": "address_2",
+        "size": 24,
+        "type": "x(24)"
+       },
+       {
+        "at": 143,
+        "name": "address_3",
+        "size": 24,
+        "type": "x(24)"
+       },
+       {
+        "at": 167,
+        "name": "address_4",
+        "size": 24,
+        "type": "x(24)"
+       },
+       {
+        "at": 191,
+        "name": "post_code",
+        "size": 12,
+        "type": "x(12)"
+       },
+       {
+        "at": 203,
+        "name": "country",
+        "size": 24,
+        "type": "x(24)"
+       },
+       {
+        "at": 227,
+        "name": "print_spool_name",
+        "size": 48,
+        "type": "x(48)"
+       },
+       {
+        "at": 275,
+        "fields": [
+         {
+          "at": 0,
+          "name": "file_status",
+          "occurs": 32,
+          "size": 1,
+          "type": "9(1)"
+         }
+        ],
+        "name": "file_statuses",
+        "size": 32
+       },
+       {
+        "at": 307,
+        "name": "pass_value",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 308,
+        "fields": [
+         {
+          "at": 0,
+          "name": "level_1",
+          "size": 1,
+          "type": "9(1)"
+         },
+         {
+          "at": 1,
+          "name": "level_2",
+          "size": 1,
+          "type": "9(1)"
+         },
+         {
+          "at": 2,
+          "name": "level_3",
+          "size": 1,
+          "type": "9(1)"
+         },
+         {
+          "at": 3,
+          "name": "level_4",
+          "size": 1,
+          "type": "9(1)"
+         },
+         {
+          "at": 4,
+          "name": "level_5",
+          "size": 1,
+          "type": "9(1)"
+         },
+         {
+          "at": 5,
+          "name": "level_6",
+          "size": 1,
+          "type": "9(1)"
+         }
+        ],
+        "name": "level",
+        "size": 6
+       },
+       {
+        "at": 314,
+        "name": "pass_word",
+        "size": 4,
+        "type": "x(4)"
+       },
+       {
+        "at": 318,
+        "name": "host",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 319,
+        "name": "op_system",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 320,
+        "name": "current_quarter",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 321,
+        "fields": [
+         {
+          "at": 0,
+          "name": "file_system_used",
+          "size": 1,
+          "type": "9(1)"
+         },
+         {
+          "at": 1,
+          "name": "file_duplicates_in_use",
+          "size": 1,
+          "type": "9(1)"
+         }
+        ],
+        "name": "rdbms_flat_statuses",
+        "size": 2
+       },
+       {
+        "at": 323,
+        "fields": [
+         {
+          "at": 0,
+          "name": "maps_ser_xx",
+          "size": 2,
+          "type": "x(2)"
+         },
+         {
+          "at": 2,
+          "name": "maps_ser_nn",
+          "size": 2,
+          "type": "binary-short"
+         }
+        ],
+        "name": "maps_ser",
+        "size": 4
+       },
+       {
+        "at": 327,
+        "name": "date_form",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 328,
+        "name": "data_capture_used",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 329,
+        "name": "rdbms_db_name",
+        "size": 12,
+        "type": "x(12)"
+       },
+       {
+        "at": 341,
+        "name": "rdbms_user",
+        "size": 12,
+        "type": "x(12)"
+       },
+       {
+        "at": 353,
+        "name": "rdbms_passwd",
+        "size": 12,
+        "type": "x(12)"
+       },
+       {
+        "at": 365,
+        "name": "vat_reg_number",
+        "size": 11,
+        "type": "x(11)"
+       },
+       {
+        "at": 376,
+        "name": "filler_376",
+        "size": 8,
+        "type": "x(8)"
+       }
+      ],
+      "name": "system_data_block",
+      "size": 384
+     },
+     {
+      "at": 384,
+      "fields": [
+       {
+        "at": 0,
+        "name": "p_c",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 1,
+        "name": "p_c_grouped",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 2,
+        "name": "p_c_level",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 3,
+        "name": "comps",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 4,
+        "name": "comps_active",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 5,
+        "name": "m_v",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 6,
+        "name": "arch",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 7,
+        "name": "trans_print",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 8,
+        "name": "trans_printed",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 9,
+        "name": "header_level",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 10,
+        "name": "sales_range",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 11,
+        "name": "purchase_range",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 12,
+        "name": "vat",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 13,
+        "name": "batch_id",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 14,
+        "name": "ledger_2nd_index",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 15,
+        "name": "irs_instead",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 16,
+        "name": "ledger_sec",
+        "size": 2,
+        "type": "binary-short"
+       },
+       {
+        "at": 18,
+        "name": "updates",
+        "size": 2,
+        "type": "binary-short"
+       },
+       {
+        "at": 20,
+        "name": "postings",
+        "size": 2,
+        "type": "binary-short"
+       },
+       {
+        "at": 22,
+        "name": "next_batch",
+        "size": 2,
+        "type": "binary-short"
+       },
+       {
+        "at": 24,
+        "name": "extra_charge_ac",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 28,
+        "name": "vat_ac",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 32,
+        "name": "print_spool_name2",
+        "size": 48,
+        "type": "x(48)"
+       }
+      ],
+      "name": "general_ledger_block",
+      "size": 80
+     },
+     {
+      "at": 464,
+      "fields": [
+       {
+        "at": 0,
+        "name": "next_folio",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 4,
+        "name": "bl_pay_ac",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 8,
+        "name": "p_creditors",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 12,
+        "name": "bl_purch_ac",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 16,
+        "name": "bl_end_cycle_date",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 20,
+        "name": "bl_next_batch",
+        "size": 2,
+        "type": "binary-short"
+       },
+       {
+        "at": 22,
+        "name": "age_to_pay",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 23,
+        "name": "purchase_ledger",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 24,
+        "name": "pl_delim",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 25,
+        "name": "entry_level",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 26,
+        "name": "p_flag_a",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 27,
+        "name": "p_flag_i",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 28,
+        "name": "p_flag_p",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 29,
+        "name": "pl_stock_link",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 30,
+        "name": "print_spool_name3",
+        "size": 48,
+        "type": "x(48)"
+       },
+       {
+        "at": 78,
+        "name": "filler_78",
+        "size": 10,
+        "type": "x(10)"
+       }
+      ],
+      "name": "purchase_ledger_block",
+      "size": 88
+     },
+     {
+      "at": 552,
+      "fields": [
+       {
+        "at": 0,
+        "name": "sales_ledger",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 1,
+        "name": "sl_delim",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 2,
+        "name": "oi_3_flag",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 3,
+        "name": "cust_flag",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 4,
+        "name": "oi_5_flag",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 5,
+        "name": "s_flag_oi_3",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 6,
+        "name": "full_invoicing",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 7,
+        "name": "s_flag_a",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 8,
+        "name": "s_flag_i",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 9,
+        "name": "s_flag_p",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 10,
+        "name": "sl_dunning",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 11,
+        "name": "sl_charges",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 12,
+        "name": "sl_own_nos",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 13,
+        "name": "sl_stats_run",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 14,
+        "name": "sl_day_book",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 15,
+        "name": "invoicer",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 16,
+        "name": "extra_desc",
+        "size": 14,
+        "type": "x(14)"
+       },
+       {
+        "at": 30,
+        "name": "extra_type",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 31,
+        "name": "extra_print",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 32,
+        "name": "sl_stock_link",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 33,
+        "name": "sl_stock_audit",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 34,
+        "name": "sl_late_per",
+        "size": 2,
+        "type": "9(2)v9(2) comp"
+       },
+       {
+        "at": 36,
+        "name": "sl_disc",
+        "size": 2,
+        "type": "9(2)v9(2) comp"
+       },
+       {
+        "at": 38,
+        "name": "extra_rate",
+        "size": 2,
+        "type": "9(2)v9(2) comp"
+       },
+       {
+        "at": 40,
+        "name": "sl_days_1",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 41,
+        "name": "sl_days_2",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 42,
+        "name": "sl_days_3",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 43,
+        "name": "sl_credit",
+        "size": 1,
+        "type": "binary-char"
+       },
+       {
+        "at": 44,
+        "name": "filler_44",
+        "size": 2,
+        "type": "binary-short"
+       },
+       {
+        "at": 46,
+        "name": "sl_min",
+        "size": 2,
+        "type": "binary-short"
+       },
+       {
+        "at": 48,
+        "name": "sl_max",
+        "size": 2,
+        "type": "binary-short"
+       },
+       {
+        "at": 50,
+        "name": "pf_retention",
+        "size": 2,
+        "type": "binary-short"
+       },
+       {
+        "at": 52,
+        "name": "first_sl_batch",
+        "size": 2,
+        "type": "binary-short"
+       },
+       {
+        "at": 54,
+        "name": "first_sl_inv",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 58,
+        "name": "sl_limit",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 62,
+        "name": "sl_pay_ac",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 66,
+        "name": "s_debtors",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 70,
+        "name": "sl_sales_ac",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 74,
+        "name": "s_end_cycle_date",
+        "size": 4,
+        "type": "binary-long"
+       },
+       {
+        "at": 78,
+        "name": "sl_comp_head_pick",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 79,
+        "name": "sl_comp_head_inv",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 80,
+        "name": "sl_comp_head_stat",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 81,
+        "name": "sl_comp_head_lets",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 82,
+        "name": "sl_vat_printed",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 83,
+        "name": "filler_83",
+        "size": 45,
+        "type": "x(45)"
+       }
+      ],
+      "name": "sales_ledger_block",
+      "size": 128
+     },
+     {
+      "at": 680,
+      "fields": [
+       {
+        "at": 0,
+        "name": "stk_abrev_ref",
+        "size": 6,
+        "type": "x(6)"
+       },
+       {
+        "at": 6,
+        "name": "stk_debug",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 7,
+        "name": "stk_manu_used",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 8,
+        "name": "stk_oe_used",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 9,
+        "name": "stk_audit_used",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 10,
+        "name": "stk_mov_audit",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 11,
+        "name": "stk_period_cur",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 12,
+        "name": "stk_period_dat",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 13,
+        "name": "filler_13",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 14,
+        "name": "stock_control",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 15,
+        "name": "stk_averaging",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 16,
+        "name": "stk_activity_rep_run",
+        "size": 1,
+        "type": "9(1)"
+       },
+       {
+        "at": 17,
+        "name": "filler_17",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 18,
+        "name": "stk_page_lines",
+        "size": 1,
+        "type": "binary-char unsigned"
+       },
+       {
+        "at": 19,
+        "name": "stk_audit_no",
+        "size": 1,
+        "type": "binary-char unsigned"
+       },
+       {
+        "at": 20,
+        "name": "filler_20",
+        "size": 68,
+        "type": "x(68)"
+       }
+      ],
+      "name": "stock_control_block",
+      "size": 88
+     },
+     {
+      "at": 768,
+      "fields": [
+       {
+        "at": 0,
+        "name": "filler_dummy",
+        "size": 128,
+        "type": "x(128)"
+       }
+      ],
+      "name": "order_entry_block",
+      "size": 128
+     },
+     {
+      "at": 896,
+      "fields": [
+       {
+        "at": 0,
+        "name": "filler_dummy4",
+        "size": 128,
+        "type": "x(128)"
+       }
+      ],
+      "name": "irs_data_block",
+      "size": 128
+     }
+    ],
+    "key": [
+     "slot"
+    ],
+    "slots": [
+     1
+    ]
+   },
+   "system_default": {
+    "fields": [
+     {
+      "name": "def_acs",
+      "occurs": 33,
+      "type": "x"
+     },
+     {
+      "name": "def_codes",
+      "occurs": 33,
+      "type": "x"
+     },
+     {
+      "name": "def_vat",
+      "occurs": 33,
+      "type": "x"
+     },
+     {
+      "name": "filler_231",
+      "type": "x(payload)"
+     }
+    ],
+    "key": [
+     "slot"
+    ],
+    "slots": [
+     2
+    ]
+   },
+   "system_final": {
+    "fields": [
+     {
+      "name": "ar1",
+      "occurs": 26,
+      "type": "x"
+     },
+     {
+      "name": "filler_416",
+      "type": "x(payload)"
+     }
+    ],
+    "key": [
+     "slot"
+    ],
+    "slots": [
+     3
+    ]
+   },
+   "system_4": {
+    "fields": [
+     {
+      "name": "filler_120",
+      "type": "x"
+     },
+     {
+      "name": "purchase_ledger_data",
+      "fields": [
+       {
+        "name": "pl_cn_unappl_this_month",
+        "type": "9v"
+       },
+       {
+        "name": "pl_credit_deductions",
+        "type": "9v"
+       },
+       {
+        "name": "pl_credit_notes_this_month",
+        "type": "9v"
+       },
+       {
+        "name": "pl_invoices_this_month",
+        "type": "9v"
+       },
+       {
+        "name": "pl_os_bal_last_month",
+        "type": "9v"
+       },
+       {
+        "name": "pl_os_bal_this_month",
+        "type": "9v"
+       },
+       {
+        "name": "pl_payments",
+        "type": "9v"
+       },
+       {
+        "name": "pl_variance",
+        "type": "9v"
+       },
+       {
+        "name": "sl4_spare3",
+        "type": "9v"
+       },
+       {
+        "name": "sl4_spare4",
+        "type": "9v"
+       }
+      ]
+     },
+     {
+      "name": "sales_ledger_data",
+      "fields": [
+       {
+        "name": "sl4_spare1",
+        "type": "9v"
+       },
+       {
+        "name": "sl4_spare2",
+        "type": "9v"
+       },
+       {
+        "name": "sl_cn_unappl_this_month",
+        "type": "9v"
+       },
+       {
+        "name": "sl_credit_deductions",
+        "type": "9v"
+       },
+       {
+        "name": "sl_credit_notes_this_month",
+        "type": "9v"
+       },
+       {
+        "name": "sl_invoices_this_month",
+        "type": "9v"
+       },
+       {
+        "name": "sl_os_bal_last_month",
+        "type": "9v"
+       },
+       {
+        "name": "sl_os_bal_this_month",
+        "type": "9v"
+       },
+       {
+        "name": "sl_payments",
+        "type": "9v"
+       },
+       {
+        "name": "sl_variance",
+        "type": "9v"
+       }
+      ]
+     }
+    ],
+    "key": [
+     "slot"
+    ],
+    "slots": [
+     4
+    ]
+   }
+  },
+  "organization": "relative"
+ },
+ "value.dat": {
+  "view": "berkeley_db_state",
+  "source": "decoded by Parity",
+  "tables": {
+   "value": {
+    "fields": [
+     {
+      "at": 0,
+      "fields": [
+       {
+        "at": 0,
+        "name": "va_system",
+        "size": 1,
+        "type": "x(1)"
+       },
+       {
+        "at": 1,
+        "fields": [
+         {
+          "at": 0,
+          "name": "va_first",
+          "size": 1,
+          "type": "x(1)"
+         },
+         {
+          "at": 1,
+          "name": "va_second",
+          "size": 1,
+          "type": "x(1)"
+         }
+        ],
+        "name": "va_group",
+        "size": 2
+       }
+      ],
+      "name": "va_code",
+      "size": 3
+     },
+     {
+      "at": 3,
+      "name": "va_gl",
+      "size": 6,
+      "type": "9(6)"
+     },
+     {
+      "at": 9,
+      "name": "va_desc",
+      "size": 24,
+      "type": "x(24)"
+     },
+     {
+      "at": 33,
+      "name": "va_print",
+      "size": 3,
+      "type": "x(3)"
+     },
+     {
+      "at": 36,
+      "name": "va_t_this",
+      "size": 4,
+      "type": "9(5) comp"
+     },
+     {
+      "at": 40,
+      "name": "va_t_last",
+      "size": 4,
+      "type": "9(5) comp"
+     },
+     {
+      "at": 44,
+      "name": "va_t_year",
+      "size": 4,
+      "type": "9(5) comp"
+     },
+     {
+      "at": 48,
+      "name": "va_v_this",
+      "size": 6,
+      "type": "s9(8)v9(2) comp-3"
+     },
+     {
+      "at": 54,
+      "name": "va_v_last",
+      "size": 6,
+      "type": "s9(8)v9(2) comp-3"
+     },
+     {
+      "at": 60,
+      "name": "va_v_year",
+      "size": 6,
+      "type": "s9(8)v9(2) comp-3"
+     }
+    ],
+    "key": [
+     "va_system",
+     "va_first",
+     "va_second"
+    ]
+   }
+  }
+ }
+}

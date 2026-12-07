@@ -1,0 +1,15 @@
+GnuCOBOL 3.2 rejects a signed RELATIVE KEY ("RELATIVE KEY rrn must be unsigned") in stock.cbl
+and sys002.cbl. ACAS 3.01.07 was written for GnuCOBOL 2.x. Make the shared Rrn field unsigned;
+record numbers are always positive, so behaviour is unchanged.
+
+--- a/copybooks/wsfnctn.cob
++++ b/copybooks/wsfnctn.cob
+@@ -7,7 +7,7 @@
+ *>
+  01  File-Access.
+      03  We-Error        binary-long.
+-     03  Rrn             binary-long.
++     03  Rrn             binary-long unsigned.
+      03  Fs-Reply        pic 99.
+      03  s1              pic x.   *> not sure this is used so lets rem it out and see
+ *>     05  s2              pic x.  *> rem'd out MF status

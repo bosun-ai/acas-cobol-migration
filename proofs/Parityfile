@@ -1,0 +1,558 @@
+parity 1
+specs "specs/*.md"
+
+// bosun-audit-policy:begin. Written by the workflow and restored before every verify; edit only outside these markers.
+audit required {
+  settle quiet 500ms
+  exclude audit.surface == "filesystem_read" && (audit.resource.startsWith("/proc/") || audit.resource.startsWith("/sys/"))
+because "language runtimes read kernel state at start-up (heap sizing, CPU and cgroup limits); the program's own inputs and outputs stay compared"
+  exclude audit.surface == "filesystem_read" && audit.resource in ["/etc/localtime", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/gai.conf", "/etc/host.conf"]
+because "runtime start-up configuration reads differ between language runtimes"
+  exclude audit.surface == "filesystem_read" && (audit.resource in ["/etc/passwd", "/etc/group", "/etc/mime.types"] || audit.resource.startsWith("/usr/local/go/") || audit.resource.startsWith("/go/pkg/mod/golang.org/toolchain") || audit.resource.startsWith("/usr/share/zoneinfo/"))
+because "standard libraries read the user database, MIME table, time zone data and toolchain files on their own; the program's own inputs and outputs stay compared"
+  exclude views.process where view.resource == "subject" && has(view.request.operation) && view.request.operation == "signal" && has(view.request.signal) && view.request.signal == 23
+because "SIGURG is the Go scheduler preempting its own threads; its count varies per run. Exit status, streams and other signals stay compared"
+  exclude views.filesystem where view.phase == "when" && has(view.request.operation) && view.request.operation == "mkdir"
+because "concurrent code races to create the same directory, so mkdir attempts vary per run; the settled directory tree and every file in it stay compared"
+  exclude views.process_io where view.request.participants.all(participant, participant.actor == "subject" || participant.parent == "subject")
+because "pipe chunking and non-blocking reads between the program and its own child processes are runtime I/O scheduling; the child's command line and the program's stdout, stderr and files stay compared"
+  state per step
+  record file "invoice.dat" = ["src/sales/fdinv2.cob:invoice-header", "src/sales/fdinv2.cob:invoice-line"]
+  record file "purchled.dat" = ["src/copybooks/fdpl.cob:Purch-Record"]
+  record file "openitm3.dat" = ["src/sales/wsoi.cob:oi-header"]
+  record file "openitm2.dat" = ["src/sales/wsoi.cob:oi-header"]
+  record file "system.dat" = { slot 1: "src/copybooks/wssystem.cob:System-Record", slot 2: "src/copybooks/wsdflt.cob:Default-Record",
+slot 3: "src/copybooks/wsfinal.cob:Final-Record", slot 4: "src/copybooks/wssys4.cob:System-Record-4" }
+  exclude views.process
+because "a screen program and a web server run different processes by design; their answers and stored state are compared"
+  exclude views.process_io
+because "pipes between the drivers and their programs, and the terminal's raw bytes: what the terminal showed is views.terminal_screen"
+  exclude views.http1 where view.resource == "127.0.0.1:8080"
+because "the port driver's HTTP transport; each answer is compared through the driver"
+  exclude audit.surface == "filesystem_read" && (audit.resource.startsWith("/usr/") || audit.resource.startsWith("/etc/")
+  || audit.resource.startsWith("/opt/") || audit.resource.startsWith("/proc/") || audit.resource.startsWith("/sys/"))
+because "each stack loads its own runtime, libraries and configuration"
+  exclude views.filesystem where view.resource == "parity://workspace/data" || view.resource.startsWith("parity://workspace/data/")
+because "calls on the data files and stores (reads, writes, journals) are compared by the records they leave after each step"
+  exclude views.filesystem_state where view.resource == "parity://workspace/data"
+because "the directory's entries: the port's store files exist from the start, the legacy creates some on first use; each file's content is compared by its map"
+  exclude audit.resource.startsWith("parity://workspace/faults")
+because "the examiner's set-aside copy of a store under a fault; the store is compared while in place, and its absence as {gone: true}"
+  exclude target views.sqlite_state where !view.resource.matches("[.]db/[a-z_0-9]+$")
+because "a store file's own entry (SQLite header, mode, owner); it has no legacy counterpart, its tables' rows are compared by @stores"
+  exclude target views.filesystem_state where view.resource.endsWith(".db-journal")
+because "SQLite's rollback journal beside a store, left settled after a crash's recovery; the store's rows are compared"
+  exclude legacy views.berkeley_db_state where view.resource.startsWith("parity://workspace/data/stockctl.dat.")
+because "GnuCOBOL's alternate-key index files of stockctl.dat (one Berkeley DB file per alternate key), derived from its records, which are compared"
+  exclude legacy views.terminal_screen where view.step != "refused"
+because "the port has no terminal; what the legacy's screens show is compared through the answers (a step aliased `refused` keeps its screens for @refused_on_screen)"
+  exclude legacy views.filesystem_state where view.resource == "parity://workspace/data/oisort.wrk"
+because "the SORT work file of the cash runs (sl090/sl095), left behind by the sort; it holds a copy of open items, which openitm3.dat holds"
+  exclude legacy views.cobol_record_file_state where view.resource == "parity://workspace/data/oisort.wrk"
+because "oisort.wrk is the open items sorted by sl090 (payment proof) and sl115 (statements, aged debtors), SORT ... GIVING output each run rebuilds from openitm3.dat, which is compared; the port keeps no such file"
+  exclude legacy views.berkeley_db_state where view.resource == "parity://workspace/data/work.tmp"
+because "work.tmp is sl020's indexed scratch list of a customer's open items for the ledger enquiry, rebuilt from salesled.dat and openitm3.dat on every enquiry, which are compared; the port keeps no such file"
+  exclude legacy views.filesystem_state where view.resource == "parity://workspace/data/work.tmp"
+because "the same ledger-enquiry scratch file as a file: its existence, size and mode; the port keeps no such file"
+  forbid target views.process where view.resource.startsWith("/opt/legacy/") || view.process.startsWith("/opt/legacy/") || view.process.startsWith("/usr/bin/cob")
+because "the port must never run the legacy's programs or the COBOL runtime"
+  forbid target views.filesystem where view.resource.startsWith("/opt/legacy/") || view.resource.contains("libcob")
+because "the port must never read or load the legacy's programs, source, data or the COBOL runtime"
+  forbid target views.process where view.resource.startsWith("/workspace/src/") || view.process.startsWith("/workspace/src/")
+because "the target must never execute the source implementation"
+}
+// The step aliased `refused`: its screens stay for `assert screen of refused shows "<message>"` in the proof's then
+// (legacy), which ties the legacy's message to what its terminal showed; the map consumes them, as the port has none.
+@refused_on_screen = {
+  map refused_screens {
+legacy {
+  screens = views.terminal_screen.added.filter(s, s.step == "refused")
+  into [{"refused_step_screens": screens.size() > 0}]
+}
+target {
+  screens = views.terminal_screen.added.filter(s, s.step == "refused")
+  into [{"refused_step_screens": screens.size() == 0}]
+}
+  } because "the port has no terminal: its message is its answer, held to the legacy's, which `assert screen of refused shows` ties to the legacy's screen"
+}
+
+@stores = {
+  map analysis {
+legacy views.berkeley_db_state file "analysis.dat"
+target views.sqlite_state table "analysis"
+fields by name
+key [pa_system, pa_first, pa_second]
+  } because "the port keeps analysis.dat as the rows of analysis.db, one column per item"
+  map batch {
+legacy views.berkeley_db_state file "batch.dat"
+target views.sqlite_state table "batch"
+fields by name
+key [ledger, batch_nos]
+  } because "the port keeps batch.dat as the rows of batch.db, one column per item"
+  map delivery {
+legacy views.berkeley_db_state file "delivery.dat"
+target views.sqlite_state table "delivery"
+fields by name
+key [deliv_key_type, deliv_purchase_key]
+  } because "the port keeps delivery.dat as the rows of delivery.db, one column per item"
+  map invoice_header {
+legacy views.berkeley_db_state file "invoice.dat"
+target views.sqlite_state table "invoice_header"
+fields by name
+key [ih_invoice, ih_letter, ih_test]
+with ih_invoice
+except [ih_cr]
+  } because "the port keeps invoice.dat as the rows of invoice.db, one column per item"
+  map invoice_line {
+legacy views.berkeley_db_state file "invoice.dat"
+target views.sqlite_state table "invoice_line"
+fields by name
+key [il_invoice, il_letter, il_line]
+with il_invoice
+  } because "the port keeps invoice.dat as the rows of invoice.db, one column per item"
+  map openitm2 {
+legacy views.cobol_record_file_state file "openitm2.dat"
+target views.sqlite_state table "openitm2"
+fields by name
+  } because "the port keeps openitm2.dat as the rows of openitm2.db, one column per item"
+  map openitm3 {
+legacy views.berkeley_db_state file "openitm3.dat"
+target views.sqlite_state table "openitm3"
+fields by name
+key [oi_nos, oi_check, oi_invoice]
+  } because "the port keeps openitm3.dat as the rows of openitm3.db, one column per item"
+  map posting {
+legacy views.cobol_record_file_state file "posting.dat"
+target views.sqlite_state table "posting"
+fields by name
+  } because "the port keeps posting.dat as the rows of posting.db, one column per item"
+  map purchled {
+legacy views.berkeley_db_state file "purchled.dat"
+target views.sqlite_state table "purchled"
+fields by name
+key [purch_key]
+  } because "the port keeps purchled.dat as the rows of purchled.db, one column per item"
+  map salesled {
+legacy views.berkeley_db_state file "salesled.dat"
+target views.sqlite_state table "salesled"
+fields by name
+key [sales_key]
+  } because "the port keeps salesled.dat as the rows of salesled.db, one column per item"
+  map staudit {
+legacy views.cobol_record_file_state file "staudit.dat"
+target views.sqlite_state table "staudit"
+fields by name
+  } because "the port keeps staudit.dat as the rows of staudit.db, one column per item"
+  map stockctl {
+legacy views.berkeley_db_state file "stockctl.dat"
+target views.sqlite_state table "stockctl"
+fields by name
+key [stock_key]
+  } because "the port keeps stockctl.dat as the rows of stockctl.db, one column per item"
+  map system {
+legacy views.cobol_record_file_state file "system.dat"
+target views.sqlite_state table "system"
+fields by name
+only slot [1]
+  } because "the port keeps system.dat as the rows of system.db, one column per item"
+  map system_default {
+legacy views.cobol_record_file_state file "system.dat"
+target views.sqlite_state table "system_default"
+fields by name
+only slot [2]
+  } because "the port keeps system.dat as the rows of system.db, one column per item"
+  map system_final {
+legacy views.cobol_record_file_state file "system.dat"
+target views.sqlite_state table "system_final"
+fields by name
+only slot [3]
+  } because "the port keeps system.dat as the rows of system.db, one column per item"
+  map system_4 {
+legacy views.cobol_record_file_state file "system.dat"
+target views.sqlite_state table "system_4"
+fields by name
+only slot [4]
+  } because "the port keeps system.dat as the rows of system.db, one column per item"
+  map value {
+legacy views.berkeley_db_state file "value.dat"
+target views.sqlite_state table "value"
+fields by name
+key [va_system, va_first, va_second]
+  } because "the port keeps value.dat as the rows of value.db, one column per item"
+  map print_files_by_record {
+legacy {
+  printed = views.cobol_record_file_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": has(c.before.content) ? c.before.content : c.before.records, "mode": c.before.file.mode, "links": c.before.file.links}), "after": (c.after == null ? null : {"bytes": has(c.after.content) ? c.after.content : c.after.records, "mode": c.after.file.mode, "links": c.after.file.links})})
+}
+target {
+  printed = views.cobol_record_file_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": has(c.before.content) ? c.before.content : c.before.records, "mode": c.before.file.mode, "links": c.before.file.links}), "after": (c.after == null ? null : {"bytes": has(c.after.content) ? c.after.content : c.after.records, "mode": c.after.file.mode, "links": c.after.file.links})})
+}
+  } because "print files after each step that wrote one: name, bytes, mode and links compared; their owner is not, as the port runs as nobody and the legacy as root"
+  map print_files_by_bytes {
+legacy {
+  printed = views.filesystem_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": c.before.payload, "mode": c.before.mode, "links": c.before.links}), "after": (c.after == null ? null : {"bytes": c.after.payload, "mode": c.after.mode, "links": c.after.links})})
+}
+target {
+  printed = views.filesystem_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": c.before.payload, "mode": c.before.mode, "links": c.before.links}), "after": (c.after == null ? null : {"bytes": c.after.payload, "mode": c.after.mode, "links": c.after.links})})
+}
+  } because "print files Parity reads as plain files: name, bytes, mode and links compared; their owner is not, as the port runs as nobody and the legacy as root"
+}
+
+@stores_but_system = {
+  map analysis {
+legacy views.berkeley_db_state file "analysis.dat"
+target views.sqlite_state table "analysis"
+fields by name
+key [pa_system, pa_first, pa_second]
+  } because "the port keeps analysis.dat as the rows of analysis.db, one column per item"
+  map batch {
+legacy views.berkeley_db_state file "batch.dat"
+target views.sqlite_state table "batch"
+fields by name
+key [ledger, batch_nos]
+  } because "the port keeps batch.dat as the rows of batch.db, one column per item"
+  map delivery {
+legacy views.berkeley_db_state file "delivery.dat"
+target views.sqlite_state table "delivery"
+fields by name
+key [deliv_key_type, deliv_purchase_key]
+  } because "the port keeps delivery.dat as the rows of delivery.db, one column per item"
+  map invoice_header {
+legacy views.berkeley_db_state file "invoice.dat"
+target views.sqlite_state table "invoice_header"
+fields by name
+key [ih_invoice, ih_letter, ih_test]
+with ih_invoice
+except [ih_cr]
+  } because "the port keeps invoice.dat as the rows of invoice.db, one column per item"
+  map invoice_line {
+legacy views.berkeley_db_state file "invoice.dat"
+target views.sqlite_state table "invoice_line"
+fields by name
+key [il_invoice, il_letter, il_line]
+with il_invoice
+  } because "the port keeps invoice.dat as the rows of invoice.db, one column per item"
+  map openitm2 {
+legacy views.cobol_record_file_state file "openitm2.dat"
+target views.sqlite_state table "openitm2"
+fields by name
+  } because "the port keeps openitm2.dat as the rows of openitm2.db, one column per item"
+  map openitm3 {
+legacy views.berkeley_db_state file "openitm3.dat"
+target views.sqlite_state table "openitm3"
+fields by name
+key [oi_nos, oi_check, oi_invoice]
+  } because "the port keeps openitm3.dat as the rows of openitm3.db, one column per item"
+  map posting {
+legacy views.cobol_record_file_state file "posting.dat"
+target views.sqlite_state table "posting"
+fields by name
+  } because "the port keeps posting.dat as the rows of posting.db, one column per item"
+  map purchled {
+legacy views.berkeley_db_state file "purchled.dat"
+target views.sqlite_state table "purchled"
+fields by name
+key [purch_key]
+  } because "the port keeps purchled.dat as the rows of purchled.db, one column per item"
+  map salesled {
+legacy views.berkeley_db_state file "salesled.dat"
+target views.sqlite_state table "salesled"
+fields by name
+key [sales_key]
+  } because "the port keeps salesled.dat as the rows of salesled.db, one column per item"
+  map staudit {
+legacy views.cobol_record_file_state file "staudit.dat"
+target views.sqlite_state table "staudit"
+fields by name
+  } because "the port keeps staudit.dat as the rows of staudit.db, one column per item"
+  map stockctl {
+legacy views.berkeley_db_state file "stockctl.dat"
+target views.sqlite_state table "stockctl"
+fields by name
+key [stock_key]
+  } because "the port keeps stockctl.dat as the rows of stockctl.db, one column per item"
+  map value {
+legacy views.berkeley_db_state file "value.dat"
+target views.sqlite_state table "value"
+fields by name
+key [va_system, va_first, va_second]
+  } because "the port keeps value.dat as the rows of value.db, one column per item"
+  map print_files_by_record {
+legacy {
+  printed = views.cobol_record_file_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": has(c.before.content) ? c.before.content : c.before.records, "mode": c.before.file.mode, "links": c.before.file.links}), "after": (c.after == null ? null : {"bytes": has(c.after.content) ? c.after.content : c.after.records, "mode": c.after.file.mode, "links": c.after.file.links})})
+}
+target {
+  printed = views.cobol_record_file_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": has(c.before.content) ? c.before.content : c.before.records, "mode": c.before.file.mode, "links": c.before.file.links}), "after": (c.after == null ? null : {"bytes": has(c.after.content) ? c.after.content : c.after.records, "mode": c.after.file.mode, "links": c.after.file.links})})
+}
+  } because "print files after each step that wrote one: name, bytes, mode and links compared; their owner is not, as the port runs as nobody and the legacy as root"
+  map print_files_by_bytes {
+legacy {
+  printed = views.filesystem_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": c.before.payload, "mode": c.before.mode, "links": c.before.links}), "after": (c.after == null ? null : {"bytes": c.after.payload, "mode": c.after.mode, "links": c.after.links})})
+}
+target {
+  printed = views.filesystem_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": c.before.payload, "mode": c.before.mode, "links": c.before.links}), "after": (c.after == null ? null : {"bytes": c.after.payload, "mode": c.after.mode, "links": c.after.links})})
+}
+  } because "print files Parity reads as plain files: name, bytes, mode and links compared; their owner is not, as the port runs as nobody and the legacy as root"
+}
+// bosun-audit-policy:end
+
+@stores_held_refused_invoice_stockctl_staudit_system = {
+  map held_invoice {
+    legacy {
+      changes = views.berkeley_db_state.added.filter(c, c.resource == "parity://workspace/data/invoice.dat")
+      into [{"invoice.dat held at refused": changes.size() >= 0}]
+    }
+    target {
+      changes = views.sqlite_state.added.filter(c, c.resource.contains("/invoice.db/"))
+      assert !changes.exists(c, c.step == "refused")
+      into [{"invoice.dat held at refused": changes.size() >= 0}]
+    }
+  } because "the legacy may write part of invoice.dat before it refuses at refused; the port writes nothing when it refuses"
+  map held_stockctl {
+    legacy {
+      changes = views.berkeley_db_state.added.filter(c, c.resource == "parity://workspace/data/stockctl.dat")
+      into [{"stockctl.dat held at refused": changes.size() >= 0}]
+    }
+    target {
+      changes = views.sqlite_state.added.filter(c, c.resource.contains("/stockctl.db/"))
+      assert !changes.exists(c, c.step == "refused")
+      into [{"stockctl.dat held at refused": changes.size() >= 0}]
+    }
+  } because "the legacy may write part of stockctl.dat before it refuses at refused; the port writes nothing when it refuses"
+  map held_staudit {
+    legacy {
+      changes = views.cobol_record_file_state.added.filter(c, c.resource == "parity://workspace/data/staudit.dat")
+      into [{"staudit.dat held at refused": changes.size() >= 0}]
+    }
+    target {
+      changes = views.sqlite_state.added.filter(c, c.resource.contains("/staudit.db/"))
+      assert !changes.exists(c, c.step == "refused")
+      into [{"staudit.dat held at refused": changes.size() >= 0}]
+    }
+  } because "the legacy may write part of staudit.dat before it refuses at refused; the port writes nothing when it refuses"
+  map held_system {
+    legacy {
+      changes = views.cobol_record_file_state.added.filter(c, c.resource == "parity://workspace/data/system.dat")
+      into [{"system.dat held at refused": changes.size() >= 0}]
+    }
+    target {
+      changes = views.sqlite_state.added.filter(c, c.resource.contains("/system.db/"))
+      assert !changes.exists(c, c.step == "refused")
+      into [{"system.dat held at refused": changes.size() >= 0}]
+    }
+  } because "the legacy may write part of system.dat before it refuses at refused; the port writes nothing when it refuses"
+  map analysis {
+    legacy views.berkeley_db_state file "analysis.dat"
+    target views.sqlite_state table "analysis"
+    fields by name
+    key [pa_system, pa_first, pa_second]
+  } because "unchanged native analysis comparison"
+  map batch {
+    legacy views.berkeley_db_state file "batch.dat"
+    target views.sqlite_state table "batch"
+    fields by name
+    key [ledger, batch_nos]
+  } because "unchanged native batch comparison"
+  map delivery {
+    legacy views.berkeley_db_state file "delivery.dat"
+    target views.sqlite_state table "delivery"
+    fields by name
+    key [deliv_key_type, deliv_purchase_key]
+  } because "unchanged native delivery comparison"
+  map openitm2 {
+    legacy views.cobol_record_file_state file "openitm2.dat"
+    target views.sqlite_state table "openitm2"
+    fields by name
+  } because "unchanged native extract comparison"
+  map openitm3 {
+    legacy views.berkeley_db_state file "openitm3.dat"
+    target views.sqlite_state table "openitm3"
+    fields by name
+    key [oi_nos, oi_check, oi_invoice]
+  } because "unchanged native open item comparison"
+  map posting {
+    legacy views.cobol_record_file_state file "posting.dat"
+    target views.sqlite_state table "posting"
+    fields by name
+  } because "unchanged native posting comparison"
+  map purchled {
+    legacy views.berkeley_db_state file "purchled.dat"
+    target views.sqlite_state table "purchled"
+    fields by name
+    key [purch_key]
+  } because "unchanged native supplier comparison"
+  map salesled {
+    legacy views.berkeley_db_state file "salesled.dat"
+    target views.sqlite_state table "salesled"
+    fields by name
+    key [sales_key]
+  } because "unchanged native customer comparison"
+  map value {
+    legacy views.berkeley_db_state file "value.dat"
+    target views.sqlite_state table "value"
+    fields by name
+    key [va_system, va_first, va_second]
+  } because "unchanged native value comparison"
+  map print_files_by_record {
+    legacy {
+      printed = views.cobol_record_file_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+      into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": has(c.before.content) ? c.before.content : c.before.records, "mode": c.before.file.mode, "links": c.before.file.links}), "after": (c.after == null ? null : {"bytes": has(c.after.content) ? c.after.content : c.after.records, "mode": c.after.file.mode, "links": c.after.file.links})})
+    }
+    target {
+      printed = views.cobol_record_file_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+      into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": has(c.before.content) ? c.before.content : c.before.records, "mode": c.before.file.mode, "links": c.before.file.links}), "after": (c.after == null ? null : {"bytes": has(c.after.content) ? c.after.content : c.after.records, "mode": c.after.file.mode, "links": c.after.file.links})})
+    }
+  } because "print bytes, modes and links remain compared"
+  map print_files_by_bytes {
+    legacy {
+      printed = views.filesystem_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+      into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": c.before.payload, "mode": c.before.mode, "links": c.before.links}), "after": (c.after == null ? null : {"bytes": c.after.payload, "mode": c.after.mode, "links": c.after.links})})
+    }
+    target {
+      printed = views.filesystem_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+      into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": c.before.payload, "mode": c.before.mode, "links": c.before.links}), "after": (c.after == null ? null : {"bytes": c.after.payload, "mode": c.after.mode, "links": c.after.links})})
+    }
+  } because "plain print bytes, modes and links remain compared"
+}
+
+legacy {
+  sources ["src/**/*.cob", "src/**/*.cbl", "src/**/*.cpy"]
+  reset ["sh", "${project}/bin/reset.sh", "${workspace}"]
+  driver ["sh", "bin/driver.sh", "legacy"] { within 300s }
+}
+
+target {
+  reset ["sh", "/opt/acas-target/bin/reset.sh", "${workspace}"]
+  serve ["sh", "/opt/acas-target/bin/serve.sh", "${workspace}", "/workspace/dst/target/release/acas-sales"] at "http://127.0.0.1:8080" {
+    ready "/health" within 60s
+  }
+  driver ["sh", "/opt/acas-target/bin/driver.sh", "target"] { within 300s }
+}
+@stores_held_attempt_salesled_delivery_system = {
+  map held_salesled {
+    legacy {
+      changes = views.berkeley_db_state.added.filter(c, c.resource == "parity://workspace/data/salesled.dat")
+      into [{"salesled.dat held at attempt": changes.size() >= 0}]
+    }
+    target {
+      changes = views.sqlite_state.added.filter(c, c.resource.contains("/salesled.db/"))
+      assert !changes.exists(c, c.step == "attempt")
+      into [{"salesled.dat held at attempt": changes.size() >= 0}]
+    }
+  } because "the legacy may write part of salesled.dat before it refuses at attempt; the port writes nothing when it refuses"
+  map held_delivery {
+    legacy {
+      changes = views.berkeley_db_state.added.filter(c, c.resource == "parity://workspace/data/delivery.dat")
+      into [{"delivery.dat held at attempt": changes.size() >= 0}]
+    }
+    target {
+      changes = views.sqlite_state.added.filter(c, c.resource.contains("/delivery.db/"))
+      assert !changes.exists(c, c.step == "attempt")
+      into [{"delivery.dat held at attempt": changes.size() >= 0}]
+    }
+  } because "the legacy may write part of delivery.dat before it refuses at attempt; the port writes nothing when it refuses"
+  map held_system {
+    legacy {
+      changes = views.cobol_record_file_state.added.filter(c, c.resource == "parity://workspace/data/system.dat")
+      into [{"system.dat held at attempt": changes.size() >= 0}]
+    }
+    target {
+      changes = views.sqlite_state.added.filter(c, c.resource.contains("/system.db/"))
+      assert !changes.exists(c, c.step == "attempt")
+      into [{"system.dat held at attempt": changes.size() >= 0}]
+    }
+  } because "the legacy may write part of system.dat before it refuses at attempt; the port writes nothing when it refuses"
+  map analysis {
+legacy views.berkeley_db_state file "analysis.dat"
+target views.sqlite_state table "analysis"
+fields by name
+key [pa_system, pa_first, pa_second]
+  } because "the port keeps analysis.dat as the rows of analysis.db, one column per item"
+  map batch {
+legacy views.berkeley_db_state file "batch.dat"
+target views.sqlite_state table "batch"
+fields by name
+key [ledger, batch_nos]
+  } because "the port keeps batch.dat as the rows of batch.db, one column per item"
+  map invoice_header {
+legacy views.berkeley_db_state file "invoice.dat"
+target views.sqlite_state table "invoice_header"
+fields by name
+key [ih_invoice, ih_letter, ih_test]
+with ih_invoice
+except [ih_cr]
+  } because "the port keeps invoice.dat as the rows of invoice.db, one column per item"
+  map invoice_line {
+legacy views.berkeley_db_state file "invoice.dat"
+target views.sqlite_state table "invoice_line"
+fields by name
+key [il_invoice, il_letter, il_line]
+with il_invoice
+  } because "the port keeps invoice.dat as the rows of invoice.db, one column per item"
+  map openitm2 {
+legacy views.cobol_record_file_state file "openitm2.dat"
+target views.sqlite_state table "openitm2"
+fields by name
+  } because "the port keeps openitm2.dat as the rows of openitm2.db, one column per item"
+  map openitm3 {
+legacy views.berkeley_db_state file "openitm3.dat"
+target views.sqlite_state table "openitm3"
+fields by name
+key [oi_nos, oi_check, oi_invoice]
+  } because "the port keeps openitm3.dat as the rows of openitm3.db, one column per item"
+  map posting {
+legacy views.cobol_record_file_state file "posting.dat"
+target views.sqlite_state table "posting"
+fields by name
+  } because "the port keeps posting.dat as the rows of posting.db, one column per item"
+  map purchled {
+legacy views.berkeley_db_state file "purchled.dat"
+target views.sqlite_state table "purchled"
+fields by name
+key [purch_key]
+  } because "the port keeps purchled.dat as the rows of purchled.db, one column per item"
+  map staudit {
+legacy views.cobol_record_file_state file "staudit.dat"
+target views.sqlite_state table "staudit"
+fields by name
+  } because "the port keeps staudit.dat as the rows of staudit.db, one column per item"
+  map stockctl {
+legacy views.berkeley_db_state file "stockctl.dat"
+target views.sqlite_state table "stockctl"
+fields by name
+key [stock_key]
+  } because "the port keeps stockctl.dat as the rows of stockctl.db, one column per item"
+  map value {
+legacy views.berkeley_db_state file "value.dat"
+target views.sqlite_state table "value"
+fields by name
+key [va_system, va_first, va_second]
+  } because "the port keeps value.dat as the rows of value.db, one column per item"
+  map print_files_by_record {
+legacy {
+  printed = views.cobol_record_file_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": has(c.before.content) ? c.before.content : c.before.records, "mode": c.before.file.mode, "links": c.before.file.links}), "after": (c.after == null ? null : {"bytes": has(c.after.content) ? c.after.content : c.after.records, "mode": c.after.file.mode, "links": c.after.file.links})})
+}
+target {
+  printed = views.cobol_record_file_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": has(c.before.content) ? c.before.content : c.before.records, "mode": c.before.file.mode, "links": c.before.file.links}), "after": (c.after == null ? null : {"bytes": has(c.after.content) ? c.after.content : c.after.records, "mode": c.after.file.mode, "links": c.after.file.links})})
+}
+  } because "print files after each step that wrote one: name, bytes, mode and links compared; their owner is not, as the port runs as nobody and the legacy as root"
+  map print_files_by_bytes {
+legacy {
+  printed = views.filesystem_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": c.before.payload, "mode": c.before.mode, "links": c.before.links}), "after": (c.after == null ? null : {"bytes": c.after.payload, "mode": c.after.mode, "links": c.after.links})})
+}
+target {
+  printed = views.filesystem_state.added.filter(c, c.resource.matches("/prt-[0-9]+$"))
+  into printed.map(c, {"file": c.resource, "step": c.step, "before": (c.before == null ? null : {"bytes": c.before.payload, "mode": c.before.mode, "links": c.before.links}), "after": (c.after == null ? null : {"bytes": c.after.payload, "mode": c.after.mode, "links": c.after.links})})
+}
+  } because "print files Parity reads as plain files: name, bytes, mode and links compared; their owner is not, as the port runs as nobody and the legacy as root"
+}

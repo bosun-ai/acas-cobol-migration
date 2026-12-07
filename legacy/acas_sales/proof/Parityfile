@@ -1,0 +1,28 @@
+parity 1
+specs "specs/*.md"
+
+// ACAS Sales + Stock against itself under required audit: what a port is compared on, minus the port. Every proof
+// freezes the clock, so the print files and the screens' time compare too.
+audit required {
+  settle quiet 500ms
+  state per step
+  record file "invoice.dat" = ["src/sales/fdinv2.cob:invoice-header", "src/sales/fdinv2.cob:invoice-line"]
+  record file "purchled.dat" = ["src/copybooks/fdpl.cob:Purch-Record"]
+  record file "openitm3.dat" = ["src/sales/wsoi.cob:oi-header"]
+  record file "openitm2.dat" = ["src/sales/wsoi.cob:oi-header"]
+  record file "system.dat" = { slot 1: "src/copybooks/wssystem.cob:System-Record", slot 2: "src/copybooks/wsdflt.cob:Default-Record",
+    slot 3: "src/copybooks/wsfinal.cob:Final-Record", slot 4: "src/copybooks/wssys4.cob:System-Record-4" }
+  exclude views.process_io where view.resource.startsWith("process://pty")
+    because "the terminal's raw bytes vary with timing; what it showed is compared as views.terminal_screen"
+}
+
+legacy {
+  sources ["src/**/*.cob", "src/**/*.cbl", "src/**/*.cpy"]
+  reset ["sh", "${project}/bin/reset.sh", "${workspace}"]
+  driver ["sh", "bin/driver.sh", "legacy"] { within 300s }
+}
+
+target {
+  reset ["sh", "${project}/bin/reset.sh", "${workspace}"]
+  driver ["sh", "bin/driver.sh", "target"] { within 300s }
+}

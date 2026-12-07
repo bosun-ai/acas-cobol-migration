@@ -1,0 +1,18 @@
+#!/bin/bash
+# Build the seed state in /opt/legacy/seed: first-run set-up through the screens (sales, general),
+# then the stock case's items, history and suppliers with stkload.
+set -euo pipefail
+. /opt/legacy/env
+export ACAS_LEDGERS=/opt/legacy/seed ACAS_IRS=/opt/legacy/seed/irs
+rm -rf /opt/legacy/seed && mkdir -p /opt/legacy/seed/irs
+cp /opt/legacy/lib/error.txt /opt/legacy/seed/
+cd /seedbuild
+python3 firstrun.py /opt/legacy/seed 15/06/2026
+cd /opt/legacy/seed
+STKSEED=/seedbuild/seed stkload
+# sl055 opens openitm2.dat EXTEND; GnuCOBOL 3.2 answers 35 for a missing file and sl055's declarative
+# ends the program before its own "open output" fallback runs. An installed system has the file.
+: > openitm2.dat
+rm -f prt-* && rm -rf /opt/legacy/spool
+chmod -R a+rwX /opt/legacy/seed
+ls -l /opt/legacy/seed

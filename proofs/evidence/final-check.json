@@ -1,0 +1,133 @@
+{
+  "status": "failed",
+  "reason": "steps failed: implement_slice, repair_slice",
+  "checks": {
+    "build": {
+      "check": "build",
+      "command": [
+        "sh",
+        "-c",
+        "cargo build --release --offline"
+      ],
+      "returncode": 0,
+      "timeout": false
+    },
+    "target_tests": {
+      "check": "target_tests",
+      "command": [
+        "sh",
+        "-c",
+        "cargo test --offline"
+      ],
+      "returncode": 0,
+      "timeout": false
+    },
+    "parity_version": {
+      "check": "parity_version",
+      "command": [
+        "parity",
+        "--version"
+      ],
+      "returncode": 0,
+      "timeout": false
+    },
+    "parity_plan": {
+      "check": "parity_plan",
+      "command": [
+        "parity",
+        "verify",
+        "--plan",
+        "--json"
+      ],
+      "returncode": 0,
+      "timeout": false
+    },
+    "parity_verify": {
+      "check": "parity_verify",
+      "command": [
+        "parity",
+        "verify",
+        "--jobs",
+        "1",
+        "--json",
+        "--deadline",
+        "15m",
+        "--report",
+        "/workspace/evidence/logs/finalize/parity-report.json"
+      ],
+      "returncode": 0,
+      "timeout": false
+    },
+    "parity_replay": {
+      "check": "parity_replay",
+      "command": [
+        "parity",
+        "verify",
+        "--offline",
+        "/workspace/evidence/logs/finalize/parity-report.json"
+      ],
+      "returncode": 0,
+      "timeout": false
+    }
+  },
+  "parity_status": "pass",
+  "step_errors": [
+    "implement_slice",
+    "repair_slice"
+  ],
+  "build_passed": true,
+  "heuristics": {
+    "framework_dependency": {
+      "named": [
+        "axum"
+      ],
+      "present": [
+        "axum"
+      ],
+      "manifests": [
+        "Cargo.toml"
+      ],
+      "ok": true
+    },
+    "raw_server_hits": 1,
+    "raw_server_examples": [
+      "src/main.rs:78"
+    ],
+    "loc_by_extension": {
+      ".toml": {
+        "files": 2,
+        "loc": 22
+      },
+      ".lock": {
+        "files": 1,
+        "loc": 1003
+      },
+      ".gitignore": {
+        "files": 1,
+        "loc": 2
+      },
+      ".rs": {
+        "files": 12,
+        "loc": 5636
+      }
+    }
+  },
+  "unproven_error_paths": {
+    "customers-runtime": {
+      "unproven": 41,
+      "never_proved": false
+    },
+    "stock": {
+      "unproven": 184,
+      "never_proved": false
+    },
+    "invoicing": {
+      "unproven": 143,
+      "never_proved": false
+    },
+    "cash-statements": {
+      "unproven": 19,
+      "never_proved": false
+    }
+  }
+}

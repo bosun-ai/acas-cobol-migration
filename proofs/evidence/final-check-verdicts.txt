@@ -1,0 +1,50 @@
+PASS cash-statements.lifecycle [default] | MATCH after.result, aged.result, entered.result, +10 more
+PASS cash-statements.multiple_deductions_excess [default] | MATCH after.result, aged.result, exact.result, +13 more
+PASS cash-statements.setup_refusals [default] | MATCH after.result, after_ageing.result, after_entry.result, +10 more
+PASS cash-statements.entry_refusals (3 cases) | MATCH after.result, entered.result, posted.result, +4 more
+PASS cash-statements.payment_boundaries (13 cases) | MATCH after.result, created.result, entered.result, +8 more
+PASS cash-statements.atomic_entry [default] | MATCH after.result, crashed.result, invoiced.result, +5 more
+PASS cash-statements.report_boundaries (15 cases) | MATCH after.result, aged.result, invoiced.result, +7 more
+PASS cash-statements.use_unapplied [default] | MATCH after.result, after_proof.result, allocated.result, +15 more
+PASS cash-statements.missing_system [default] | MATCH after.result, broken.result, mended.result, +1 more
+PASS cash-statements.multiple_allocations [default] | MATCH after.result, aged_before.result, created.result, +14 more
+PASS customers-runtime.seed_and_ledger [default] | MATCH acme.result, bright.result, next.result, +1 more
+PASS customers-runtime.crud_delivery_notes [default] | MATCH amended.result, changed.result, created.result, +6 more
+PASS customers-runtime.operator_hold [default] | MATCH held.result, refused.result, released.result
+PASS customers-runtime.missing_system [default] | MATCH broken.result, mended.result, next.result, +1 more
+PASS customers-runtime.readonly_writes (2 cases) | MATCH after.result, attempt.result, broken.result, +1 more
+PASS customers-runtime.readonly_system [default] | MATCH broken.result, mended.result, next.result, +1 more
+PASS customers-runtime.address_refusals (12 cases) | MATCH next.result, refused.result
+PASS customers-runtime.form_boundaries (13 cases) | MATCH after.result, created.result
+PASS customers-runtime.check_digits (11 cases) | MATCH created.result, stored.result
+PASS customers-runtime.atomic_create [default] | MATCH crashed.result, next.result
+PASS invoicing.lifecycle [default] | MATCH declined.result, entered.result, final.result, +11 more
+PASS invoicing.amend_quantity_refusal [default] | MATCH after.result, entered.result, refused.result
+PASS invoicing.entry_refusals (5 cases) | MATCH after.result, refused.result
+PASS invoicing.pages (13 cases) | MATCH after.result, entered.result, posted.result, +5 more
+PASS invoicing.readonly_audit [default] | MATCH after.result, broken.result, mended.result, +2 more
+PASS invoicing.atomic_entry [default] | MATCH after.result, crashed.result
+PASS invoicing.readonly_stock [default] | MATCH after.result, broken.result, mended.result, +2 more
+PASS invoicing.field_boundaries (17 cases) | MATCH after.result, created.result, entered.result, +6 more
+PASS invoicing.warning_and_multiple [default] | MATCH accepted.result, after_refusal.result, changed.result, +11 more
+PASS stock.enquiry_defaults [default] | MATCH date_read.result, initial.result
+PASS stock.movements_reports_cycle [default] | MATCH activity.result, added.result, after_add.result, +19 more
+PASS stock.crud_renumber [default] | MATCH amended.result, browsed.result, changed_read.result, +6 more
+PASS stock.create_refusals (6 cases) | MATCH next.result, refused.result
+PASS stock.close_requires_reports [default] | MATCH after.result, noop.result, refused.result, +1 more
+PASS stock.readonly_stock [default] | MATCH after.result, broken.result, mended.result, +1 more
+PASS stock.quantity_boundaries (9 cases) | MATCH after.result, audit_read.result, moved.result, +1 more
+PASS stock.business_date_boundaries (8 cases) | MATCH dated.result, next.result, stored.result
+PASS stock.form_boundaries (9 cases) | MATCH created.result, stored.result
+PASS stock.readonly_audit [default] | MATCH after.result, before.result, broken.result, +5 more
+PASS stock.missing_system [default] | MATCH after.result, broken.result, initialized.result, +2 more
+PASS stock.readonly_system [default] | MATCH after.result, broken.result, initialized.result, +2 more
+PASS stock.report_ranges (2 cases) | MATCH current.result, history.result, ordered.result, +5 more
+PASS stock.atomic_movement [default] | MATCH before.result, crashed.result, next.result, +2 more
+PASS stock.report_refusals (4 cases) | MATCH next.result, refused.result
+PASS stock.missing_suppliers [default] | MATCH broken.result, mended.result, next.result, +1 more
+PASS stock.renumber_order_refusal [default] | MATCH after.result, ordered.result, refused.result, +1 more
+PASS stock.delete_nonzero_refusal [default] | MATCH after.result, refused.result
+PASS stock.operator_contention [default] | MATCH held.result, refused.result, released.result
+WARNING subjects differ structurally — legacy only: berkeley_db_state, cobol_record_file_state, terminal_screen; target only: all_or_nothing, sqlite_state (advisory; did not block)
+Summary: 174 passed, 1 warning, 1 advisory | seed 88256797364313 | report: /workspace/evidence/logs/finalize/parity-report.json

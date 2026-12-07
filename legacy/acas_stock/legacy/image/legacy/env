@@ -1,0 +1,8 @@
+# Environment for running ACAS Stock Control; source it: . /opt/legacy/env
+export ACAS_LEDGERS=${ACAS_LEDGERS:-/opt/legacy/data}
+export ACAS_IRS=${ACAS_IRS:-$ACAS_LEDGERS/irs}
+export ACAS_BIN=${ACAS_BIN:-/opt/legacy/bin}
+export ACAS_SPOOL=${ACAS_SPOOL:-/opt/legacy/spool}
+export COB_LIBRARY_PATH=/opt/legacy/lib
+export PATH=/opt/legacy/bin:$PATH
+export TERM=${TERM:-xterm}

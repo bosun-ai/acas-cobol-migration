@@ -1,0 +1,28 @@
+ACAS Sales and Stock migration: migrated application, Parity proofs and legacy build scripts
+Copyright 2026 Bosun
+
+This repository is licensed under the GNU General Public License, version 2 only (GPL-2.0-only; see LICENSE).
+
+It derives from ACAS, the Applewood Computers Accounting System, copyright (c) Vincent Bryan Coen, 1976-2013 and
+later, licensed under the GNU General Public License version 2 only. Upstream: https://sourceforge.net/projects/acas/.
+Release used: ACAS 3.01.07, https://downloads.sourceforge.net/project/acas/acas-3.01.07.tar.gz
+(SHA-256 9b4932888ba79436cdd260d76c9b831a26838db83c3ebedff2832a8683f9fa30).
+
+Derived from ACAS: the migrated application in target/ (a translation of ACAS programs to Rust); the build patch in
+legacy/acas_stock/legacy/image/patches/; the drivers, proofs and target tools, which quote ACAS's screens, messages
+and record layouts; the seed data, entered through ACAS's own screens; and the video and stills in media/, which show
+ACAS running. Bosun's own scripts in this repository are not separable from these and are distributed under the same
+licence.
+
+The ACAS source is not included. The legacy build downloads it from the upstream release and checks its SHA-256; at
+run time the harness copies the built sources into the proof project (proofs/src), from that download.
+
+This is reference material from an evaluation, published to show the method and the evidence. The migrated
+application is not a supported product and is not for production use. It comes without any warranty, to the extent
+permitted by law (sections 11 and 12 of the licence). It is not affiliated with or endorsed by ACAS or its author.
+
+Not included, and under their own licences: GnuCOBOL, Berkeley DB, the Debian base image, Rust, Parity, and the Rust
+crates the migrated application depends on (axum, tokio, rusqlite with its bundled SQLite, serde, serde_json,
+rust_decimal, chrono and their dependencies, pinned in target/Cargo.lock). One of those dependencies, sync_wrapper
+(used by axum), is licensed under the Apache License 2.0 only; the Free Software Foundation considers that licence
+incompatible with GPL version 2. This repository distributes source only, no binaries.

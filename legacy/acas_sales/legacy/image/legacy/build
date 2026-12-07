@@ -1,0 +1,39 @@
+#!/bin/bash
+# Build ACAS Sales, Stock and General Ledger (plus pl010, supplier maintenance) from /opt/legacy/src
+# into /opt/legacy/lib (called modules) and /opt/legacy/bin (the menu programs sales, stock, general).
+#
+# As in the stock case, every program is compiled with copybooks/ as the working directory so that
+# `copy "wsnames.cob"` takes the shared copybooks/wsnames.cob, not the stale per-module copy; the
+# module's own directory comes second on the copybook path for its sel*/fd*/ws* files.
+#
+# Not built: common/acas011 (the RDBMS file layer, unused with COBOL data files; GnuCOBOL 3.2
+# rejects it: "STRING item must be USAGE DISPLAY"), the rest of purchase/ and IRS.
+set -euo pipefail
+# ACAS_TRACE=1 (the coverage image, acas-sales-legacy:1-trace) compiles every program with -ftraceall; the
+# graded image is built without it.
+TRACE=()
+[ -n "${ACAS_TRACE:-}" ] && TRACE=(-ftraceall)
+SRC=/opt/legacy/src
+LIB=/opt/legacy/lib BIN=/opt/legacy/bin
+mkdir -p "$LIB" "$BIN"
+cd "$SRC/copybooks"
+
+module() {   # module SOURCE.cbl [cobc flags]
+  local src=$1; shift
+  cobc -m "${TRACE[@]}" -I . -I "$(dirname "$src")" "$@" -o "$LIB/$(basename "$src" .cbl).so" "$src"
+}
+
+for f in ../common/maps0[149].cbl ../common/maps99.cbl ../common/sys002.cbl \
+         ../stock/st0*.cbl ../sales/sl*.cbl ../general/gl*.cbl ../purchase/pl010.cbl; do
+  module "$f"
+done
+module ../common/xl150.cbl -free           # sales end of cycle; free format, as common/comp-common.sh
+for m in stock sales general; do
+  cobc -x "${TRACE[@]}" -I . -I "../$m" -o "$BIN/$m" "../$m/$m.cbl"
+done
+# maps99 messages: the sales copy (026 says "Advise Dealer") plus 033 and 045, which only stock/ has
+cat "$SRC/sales/error.txt" "$SRC/stock/error.txt" | sort -s -u -k1.1,1.3 > "$LIB/error.txt"
+for f in /opt/legacy/tools/*.cbl; do
+  cobc -x -free -I "$SRC/copybooks" -o "$BIN/$(basename "$f" .cbl)" "$f"
+done
+echo "built ACAS sales, stock and general into $BIN and $LIB ($(ls "$LIB"/*.so | wc -l) modules)"

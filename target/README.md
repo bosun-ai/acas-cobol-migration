@@ -1,8 +1,9 @@
 # acas-sales: ACAS Sales and Stock as a Rust and SQLite application
 
-The migrated application, as the agent left it at the end of trial t1 (nothing edited since; only the agent's tool
-configuration and the build output are left out). It passes 294 of the 320 hidden cases; see the repository README
-for the 26 it does not.
+The migrated application, as the agent left it at the end of the round-3 run and its three Accept rounds (nothing
+edited since; only the agent's tool configuration and the build output are left out). It passes 320 of 320 on the
+development suite, every case of blind suites 1 and 2, and 148 of 158 on blind suite 3; see the repository README for
+the 10 it does not.
 
 It is a web server (axum) with one HTTP/JSON operation per business action of the legacy, and plain web pages over
 them. Each ACAS data file is one SQLite file in `DATA_DIR` (`salesled.db`, `invoice.db`, `stockctl.db`, ...), its
@@ -11,22 +12,20 @@ it rolls back anything a crash left half-done.
 
 | File | What it does |
 |---|---|
-| `src/main.rs` | Start-up and the routes |
-| `src/runtime.rs` | The stores: opening the SQLite files, one transaction per operation, crash recovery, missing and read-only stores, refusals, and the operator sessions (a second operator is refused while the first holds the menu) |
-| `src/customers.rs` | Customers: check digits, create, amend, delete, display, the ledger enquiry |
-| `src/invoices.rs`, `src/invoice_print.rs` | Invoice entry and amendment, taking stock off with its audit trail; print, proof and posting runs |
-| `src/cash.rs`, `src/cash_print.rs` | Payments, their appropriation, proof and posting |
-| `src/debtors.rs` | Statements and aged debtors |
-| `src/stock.rs`, `src/stock_print.rs` | Stock Control: items, additions, deductions, orders, the audit trail, reports, period end and end of cycle |
-| `src/defaults.rs` | The default records ACAS creates on first use (from sl070) |
-| `src/web.rs` | The web pages |
+| `src/main.rs` | Start-up, the routes, and the operator sessions (a second operator is refused while the first holds the menu) |
+| `src/store.rs` | The stores: opening the SQLite files that exist, one transaction across them per operation, crash recovery, refusals |
+| `src/customers.rs` | Customers: check digits, create, amend, delete, display, the ledger enquiry; the business date |
+| `src/invoices.rs` | Invoice entry and amendment, taking stock off with its audit trail; print, proof and posting runs |
+| `src/cash.rs` | Payments, their appropriation, proof and posting; statements and aged debtors |
+| `src/stock.rs` | Stock Control: items, additions, deductions, orders, the audit trail, reports, period end and end of cycle |
+| `src/ui.rs` | The web pages. They show the results of runs and enquiries as JSON, not as the printed documents, and have no invoice enquiry or amendment page |
 
 ## Build and run
 
 ```sh
 cargo build --release --locked                    # produces target/release/acas-sales
 DATA_DIR=/path/to/stores PORT=8080 ./target/release/acas-sales
-# open http://localhost:8080 ; /health answers OK
+# open http://localhost:8080 ; /health answers {"status":"ok"}
 ```
 
 `DATA_DIR` must hold the seed stores, one SQLite file per ACAS data file. Make them from the seed records in the
@@ -38,5 +37,5 @@ seed) with the harness's store tool:
 python3 legacy/acas_sales/target/store.py load seed-records.json /path/to/stores
 ```
 
-The trial built it offline against vendored crates (`cargo build --release --offline`, Rust 1.99.1); the versions
+The runs built it offline against vendored crates (`cargo build --release --offline`); the versions
 are pinned in `Cargo.lock`. It ran as an unprivileged user, restarted after a kill (`legacy/acas_sales/target/bin/serve.sh`).

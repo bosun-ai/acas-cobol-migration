@@ -1,32 +1,216 @@
-//! Stock forms, movements, audit, reports, cycle close and business dates.
+//! Stock maintenance, movements, audit and reports using atomic SQLite transactions.
 use crate::{
-    runtime::{self, AppState, Error, Record, Result, integer, text},
-    stock_print, web,
+    customers::from_days,
+    invoices,
+    store::{self, Error, Record, Stores, number, text},
 };
-use axum::{
-    Json,
-    extract::{Path, State, rejection::JsonRejection},
-    http::HeaderMap,
-    response::{IntoResponse, Response},
-};
-use chrono::{Datelike, NaiveDate};
-use rusqlite::{Connection, types::Value as SqlValue};
+use chrono::{Datelike, NaiveDate, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
-use std::{str::FromStr, sync::Arc};
-
-pub const TEXT_FIELDS: &[(&str, &str, usize)] = &[
-    ("stockNumber", "stock_key", 13),
-    ("abbrev", "stock_abrev_key", 7),
-    ("description", "stock_desc", 32),
-    ("location", "stock_location", 10),
-    ("supplier1", "stock_supplier_p1", 7),
-    ("supplier2", "stock_supplier_p2", 7),
-    ("supplier3", "stock_supplier_p3", 7),
-    ("salesAnalysisCode", "", 2),
-    ("purchaseAnalysisCode", "", 2),
-];
-pub const NUM_FIELDS: &[(&str, &str)] = &[
+use std::{path::Path, str::FromStr};
+type Result<T> = std::result::Result<T, Error>;
+fn put(record: &mut Record, key: &str, value: impl Into<Value>) {
+    record.insert(key.into(), value.into());
+}
+fn dec(raw: &str) -> Decimal {
+    Decimal::from_str(raw).unwrap_or_default()
+}
+fn amount(record: &Record, key: &str) -> Decimal {
+    dec(text(record, key))
+}
+fn fixed(value: Decimal, places: u32) -> String {
+    format!(
+        "{:.*}",
+        places as usize,
+        value.round_dp_with_strategy(places, RoundingStrategy::ToZero)
+    )
+}
+// Packed decimal assignments discard excess leading digits without SIZE ERROR.
+fn packed(value: Decimal, digits: u32, places: u32) -> Decimal {
+    dec(&fixed(value, places)) % Decimal::from(10_i64.pow(digits))
+}
+fn fields(body: &Value, allowed: &[&str]) -> Result<()> {
+    if body
+        .as_object()
+        .is_none_or(|object| object.keys().any(|key| !allowed.contains(&key.as_str())))
+    {
+        return Err(Error::validation());
+    }
+    Ok(())
+}
+fn input(body: &Value, key: &str, default: &str, width: usize) -> Result<String> {
+    let Some(value) = body.get(key) else {
+        return Ok(default.into());
+    };
+    let raw = if value.is_null() {
+        ""
+    } else {
+        value.as_str().ok_or_else(Error::validation)?
+    };
+    if raw.len() > width || !raw.bytes().all(|byte| (32..=126).contains(&byte)) {
+        return Err(Error::validation());
+    }
+    Ok(raw.trim_end().into())
+}
+fn integer(body: &Value, key: &str, default: i64, signed: bool) -> Result<i64> {
+    let Some(value) = body.get(key) else {
+        return Ok(default);
+    };
+    let result = if value.is_null() {
+        0
+    } else {
+        value.as_i64().ok_or_else(Error::validation)?
+    };
+    if !(-999999..=999999).contains(&result) || (!signed && result < 0) {
+        return Err(Error::validation());
+    }
+    Ok(result)
+}
+fn money_input(
+    body: &Value,
+    key: &str,
+    default: Decimal,
+    digits: usize,
+    places: u32,
+) -> Result<Decimal> {
+    let Some(value) = body.get(key) else {
+        return Ok(default);
+    };
+    let raw = if value.is_null() || value.as_str() == Some("") {
+        "0"
+    } else {
+        value.as_str().ok_or_else(Error::validation)?
+    };
+    let parts = raw.split('.').collect::<Vec<_>>();
+    if parts.len() > 2
+        || parts[0].is_empty()
+        || parts[0].len() > digits
+        || !parts[0].bytes().all(|byte| byte.is_ascii_digit())
+        || parts.get(1).is_some_and(|part| {
+            part.is_empty()
+                || part.len() > places as usize
+                || !part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        return Err(Error::validation());
+    }
+    Decimal::from_str(raw).map_err(|_| Error::validation())
+}
+fn boolean(body: &Value, key: &str, default: bool) -> Result<bool> {
+    body.get(key).map_or(Ok(default), |value| {
+        value.as_bool().ok_or_else(Error::validation)
+    })
+}
+fn date_input(body: &Value, key: &str, default: i64) -> Result<i64> {
+    if body.get(key).is_none() {
+        return Ok(default);
+    }
+    let raw = input(body, key, "", 10)?;
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    if raw.len() != 10
+        || !raw.bytes().enumerate().all(|(index, byte)| {
+            if index == 4 || index == 7 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+    {
+        return Err(Error::validation());
+    }
+    let day = NaiveDate::parse_from_str(&raw, "%Y-%m-%d")
+        .map_err(|_| Error::refusal("ST005", "ST005 Invalid Date"))?;
+    Ok((day - NaiveDate::from_ymd_opt(1600, 12, 31).unwrap()).num_days())
+}
+fn nullable(raw: &str) -> Value {
+    if raw.is_empty() {
+        Value::Null
+    } else {
+        json!(raw)
+    }
+}
+fn supplier_key(raw: &str) -> Result<String> {
+    if raw.len() == 7 || raw.is_empty() {
+        return Ok(raw.into());
+    }
+    if raw.len() != 6 {
+        return Err(Error::refusal(
+            "ST103",
+            "ST103 Abbreviated Stock number Invalid",
+        ));
+    }
+    let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-";
+    let mut sum = 0;
+    for (index, character) in raw.chars().enumerate() {
+        let position = alphabet
+            .find(character)
+            .ok_or_else(|| Error::refusal("ST103", "ST103 Abbreviated Stock number Invalid"))?;
+        sum += (position + 1) * (7 - index);
+    }
+    Ok(format!("{raw}{}", (11 - sum % 11) % 10))
+}
+fn iso(day: i64) -> Value {
+    if day == 0 {
+        Value::Null
+    } else {
+        json!(from_days(day).to_string())
+    }
+}
+fn uk(day: i64) -> String {
+    if day == 0 {
+        String::new()
+    } else {
+        from_days(day).format("%d/%m/%Y").to_string()
+    }
+}
+fn system(stores: &Stores) -> Result<Record> {
+    store::rows(&stores.connection, "SELECT * FROM system WHERE slot=1", &[])?
+        .pop()
+        .ok_or_else(Error::validation)
+}
+fn find(stores: &Stores, key: &str, abbrev: bool) -> Result<Option<Record>> {
+    let column = if abbrev {
+        "stock_abrev_key"
+    } else {
+        "stock_key"
+    };
+    Ok(store::rows(
+        &stores.connection,
+        &format!("SELECT * FROM stockctl WHERE {column}=?"),
+        &[&key],
+    )?
+    .pop())
+}
+fn all(stores: &Stores, order: &str) -> Result<Vec<Record>> {
+    store::rows(
+        &stores.connection,
+        &format!("SELECT * FROM stockctl ORDER BY {order}"),
+        &[],
+    )
+}
+fn item_json(record: &Record) -> Value {
+    let mut result = json!({"stockNumber":text(record,"stock_key"),"abbrev":text(record,"stock_abrev_key"),"description":text(record,"stock_desc"),"location":text(record,"stock_location"),"servicesOnly":text(record,"stock_services_flag")=="Y","supplier1":nullable(text(record,"stock_supplier_p1")),"supplier2":nullable(text(record,"stock_supplier_p2")),"supplier3":nullable(text(record,"stock_supplier_p3")),"dateOrdered":iso(number(record,"stock_order_date")),"dateDue":iso(number(record,"stock_order_due")),"history":(1..=12).map(|month|json!({"month":month,"additions":number(record,&format!("stock_td_adds__{month:02}")),"deductions":number(record,&format!("stock_td_deds__{month:02}"))})).collect::<Vec<_>>()});
+    for (field, column) in COUNTS {
+        result[field] = json!(number(record, column));
+    }
+    for (field, column, _) in MONEY {
+        result[field] = json!(text(record, column));
+    }
+    result["lastCost"] = json!(text(record, "stock_last_actual_cost"));
+    result["periodAdditions"] = json!(number(record, "stock_adds"));
+    result["periodDeductions"] = json!(number(record, "stock_deducts"));
+    for (field, prefix) in [("salesAnalysisCode", "sa"), ("purchaseAnalysisCode", "pa")] {
+        result[field] = nullable(&format!(
+            "{}{}",
+            text(record, &format!("stock_{prefix}_first")),
+            text(record, &format!("stock_{prefix}_second"))
+        ));
+    }
+    result
+}
+const COUNTS: [(&str, &str); 6] = [
     ("quantityHeld", "stock_held"),
     ("reorderPoint", "stock_reorder_pnt"),
     ("reorderQuantity", "stock_std_reorder"),
@@ -34,947 +218,1299 @@ pub const NUM_FIELDS: &[(&str, &str)] = &[
     ("backOrdered", "stock_back_ordered"),
     ("salesOrdersOutstanding", "stock_pre_sales"),
 ];
-pub const MONEY_FIELDS: &[(&str, &str, usize, u32)] = &[
-    ("retailPrice", "stock_retail", 7, 2),
-    ("averageCost", "stock_cost", 7, 4),
-    ("stockValue", "stock_value", 9, 2),
+const MONEY: [(&str, &str, u32); 3] = [
+    ("retailPrice", "stock_retail", 2),
+    ("averageCost", "stock_cost", 4),
+    ("stockValue", "stock_value", 2),
 ];
-fn refusal(message: &str) -> Error {
-    Error::refusal(message.split_whitespace().next().unwrap_or(""), message)
+fn open_write(data: &Path, maintenance: bool, audit: bool) -> Result<Stores> {
+    let mut names = vec![
+        ("system", true),
+        ("stockctl", true),
+        ("analysis", true),
+        ("value", true),
+    ];
+    if maintenance {
+        names.push(("purchled", false));
+    }
+    if audit {
+        names.push(("staudit", true));
+    }
+    if maintenance && !data.join("purchled.db").is_file() {
+        return Err(Error::refusal(
+            "ST104",
+            "ST104 Purchase Ledger not yet set up, Aborting / S-045 Press Return For Menu",
+        ));
+    }
+    if !maintenance && Stores::open(data, &[("stockctl", true)]).is_err() {
+        return Err(Error::refusal(
+            "ST201",
+            "ST201 Stock File not found 42 / S-045 Press Return For Menu",
+        ));
+    }
+    let stores = Stores::open(data, &names)?;
+    invoices::defaults(&stores.connection)?;
+    Ok(stores)
 }
-pub fn number(row: &Record, field: &str) -> Decimal {
-    row.get(field)
-        .map(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| v.to_string())
-        })
-        .and_then(|v| Decimal::from_str(&v).ok())
-        .unwrap_or_default()
+fn refused(stores: Stores, code: &str, message: &str) -> Result<Value> {
+    // Abandoned entries retain menu-created defaults, but no business mutations.
+    stores.finish()?;
+    Err(Error::refusal(code, message))
 }
-pub fn trunc(value: Decimal, places: u32) -> Decimal {
-    value.round_dp_with_strategy(places, RoundingStrategy::ToZero)
+fn finish(stores: Stores, sys: &Record) -> Result<()> {
+    store::insert(&stores.connection, "system", sys)?;
+    stores.finish()
 }
-fn money(row: &mut Record, field: &str, value: Decimal, places: usize) {
-    row.insert(
-        field.into(),
-        json!(format!("{:.*}", places, trunc(value, places as u32))),
-    );
-}
-fn numeric(value: &Value, digits: usize, places: u32, signed: bool) -> Result<Decimal> {
-    let raw = value
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| value.to_string());
-    let unsigned = if signed {
-        raw.strip_prefix('-').unwrap_or(&raw)
-    } else {
-        &raw
-    };
-    let parts: Vec<_> = unsigned.split('.').collect();
-    if parts.len() > 2
-        || parts[0].is_empty()
-        || parts[0].len() > digits
-        || !parts[0].bytes().all(|b| b.is_ascii_digit())
-        || (parts.len() == 2
-            && (places == 0
-                || parts[1].is_empty()
-                || parts[1].len() > places as usize
-                || !parts[1].bytes().all(|b| b.is_ascii_digit())))
+fn complete(stores: Stores, sys: &Record, result: Result<Value>) -> Result<Value> {
+    // Business validation precedes writes; only menu defaults survive refusals.
+    // Store failures instead roll back every attached database.
+    if result
+        .as_ref()
+        .is_err_and(|error| error.code == "STORE_ERROR")
     {
-        return Err(Error::validation("Invalid numeric field"));
+        return result;
     }
-    Decimal::from_str(&raw).map_err(|_| Error::validation("Invalid numeric field"))
+    finish(stores, sys)?;
+    result
 }
-fn validate(input: &Record, op: &str) -> Result<()> {
-    for (field, value) in input {
-        let width = match (op, field.as_str()) {
-            ("create" | "amend", name) => TEXT_FIELDS
-                .iter()
-                .find(|(f, _, _)| *f == name)
-                .map(|(_, _, w)| *w),
-            ("renumber", "newStockNumber") => Some(13),
-            ("renumber", "newAbbrev") => Some(7),
-            ("add" | "deduct" | "order", "item") => Some(13),
-            ("report", "fromStockNumber" | "toStockNumber") => Some(13),
-            ("report", "fromAbbrev" | "toAbbrev") => Some(7),
-            ("report", "selection") => Some(20),
-            _ => None,
-        };
-        if let Some(width) = width {
-            if !value.as_str().is_some_and(|v| runtime::ascii(v, width)) {
-                return Err(Error::validation(&format!("Invalid {field}")));
-            }
-            if op == "amend" && field == "stockNumber" {
-                return Err(Error::validation("Unknown field stockNumber"));
-            }
-        } else if (matches!(op, "create" | "amend") && NUM_FIELDS.iter().any(|(f, _)| *f == field))
-            || (op == "order" && matches!(field.as_str(), "onOrder" | "backOrdered"))
-            || (matches!(op, "add" | "deduct") && field == "quantity")
-        {
-            numeric(value, 6, 0, matches!(op, "add" | "deduct"))?;
-        } else if matches!(op, "create" | "amend")
-            && MONEY_FIELDS.iter().any(|(f, _, _, _)| *f == field)
-        {
-            let (_, _, digits, places) = MONEY_FIELDS
-                .iter()
-                .find(|(f, _, _, _)| *f == field)
-                .unwrap();
-            numeric(value, *digits, *places, false)?;
-        } else if op == "add" && field == "unitCost" {
-            numeric(value, 6, 2, false)?;
-        } else if (matches!(op, "create" | "amend" | "order")
-            && matches!(field.as_str(), "dateOrdered" | "dateDue"))
-            || (op == "date" && field == "date")
-        {
-            if !value.as_str().is_some_and(|v| {
-                v.is_empty()
-                    || (v.len() == 10
-                        && v.bytes().enumerate().all(|(i, b)| {
-                            if i == 4 || i == 7 {
-                                b == b'-'
-                            } else {
-                                b.is_ascii_digit()
-                            }
-                        }))
-            }) {
-                return Err(Error::validation("Invalid date field"));
-            }
-        } else if (matches!(op, "create" | "amend") && field == "servicesOnly")
-            || (op == "period" && field == "clearAudit")
-            || (op == "cycle" && matches!(field.as_str(), "clearPeriod" | "clearYear"))
-        {
-            if !value.is_boolean() {
-                return Err(Error::validation("Expected boolean"));
-            }
+/// Read one stock number without requiring writable stores.
+pub fn item(data: &Path, key: &str) -> Result<Value> {
+    let stores = Stores::open(data, &[("stockctl", false)])?;
+    let record = find(&stores, &key.to_uppercase(), false)?
+        .ok_or_else(|| Error::refusal("ITEM_NOT_FOUND", ""))?;
+    Ok(item_json(&record))
+}
+/// List stock records in primary-key order.
+pub fn items(data: &Path) -> Result<Value> {
+    let stores = Stores::open(data, &[("stockctl", false)])?;
+    Ok(json!({"items":all(&stores,"stock_key")?.iter().map(item_json).collect::<Vec<_>>()}))
+}
+/// Create or amend a stock item with supplier and analysis validation.
+pub fn save(data: &Path, key: Option<&str>, body: &Value) -> Result<Value> {
+    let allowed = [
+        "stockNumber",
+        "abbrev",
+        "description",
+        "location",
+        "supplier1",
+        "supplier2",
+        "supplier3",
+        "salesAnalysisCode",
+        "purchaseAnalysisCode",
+        "servicesOnly",
+        "quantityHeld",
+        "reorderPoint",
+        "reorderQuantity",
+        "onOrder",
+        "backOrdered",
+        "salesOrdersOutstanding",
+        "retailPrice",
+        "averageCost",
+        "stockValue",
+        "dateOrdered",
+        "dateDue",
+    ];
+    fields(body, &allowed)?;
+    if key.is_some() && (body.get("abbrev").is_some() || body.get("stockNumber").is_some()) {
+        return Err(Error::validation());
+    }
+    let number_key = if let Some(key) = key {
+        key.trim_end().to_uppercase()
+    } else {
+        input(body, "stockNumber", "", 13)?.to_uppercase()
+    };
+    let stores = open_write(data, true, false)?;
+    let sys = system(&stores)?;
+    let result = (|| {
+        if number_key.is_empty() {
+            return Err(Error::refusal("NO_ITEM", ""));
+        }
+        let current = find(&stores, &number_key, false)?;
+        let mut record = if key.is_some() {
+            current.ok_or_else(|| {
+                // The action adapter represents a null path parameter as "None".
+                if key == Some("None") {
+                    Error::refusal("NO_ITEM", "")
+                } else {
+                    Error::refusal("ST114", "ST114 Stock Number not found")
+                }
+            })?
         } else {
-            return Err(Error::validation(&format!("Unknown field {field}")));
-        }
-    }
-    Ok(())
-}
-pub fn date_number(date: &str) -> Option<i64> {
-    let parsed = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    if parsed.year() < 1601 || parsed.year() > 9999 {
-        return None;
-    }
-    Some((parsed - NaiveDate::from_ymd_opt(1600, 12, 31)?).num_days())
-}
-pub fn iso_day(day: i64) -> Value {
-    if day == 0 {
-        return Value::Null;
-    }
-    NaiveDate::from_ymd_opt(1600, 12, 31)
-        .and_then(|base| base.checked_add_signed(chrono::Duration::days(day)))
-        .map(|date| json!(date.format("%Y-%m-%d").to_string()))
-        .unwrap_or(Value::Null)
-}
-pub fn display_day(day: i64) -> String {
-    runtime::day(day).as_str().unwrap_or("").to_string()
-}
-fn nullable(value: &str) -> Value {
-    if value.is_empty() {
-        Value::Null
-    } else {
-        json!(value)
-    }
-}
-pub fn form(row: &Record) -> Value {
-    let mut out = Record::new();
-    for (field, column, _) in TEXT_FIELDS {
-        if column.is_empty() {
-            continue;
-        }
-        let value = text(row, column);
-        out.insert(
-            (*field).into(),
+            let abbrev = input(body, "abbrev", "", 7)?.to_uppercase();
+            if abbrev.is_empty() {
+                return Err(Error::refusal(
+                    "ST102",
+                    "ST102 Abbreviated Stock number Must be present",
+                ));
+            }
+            if current.is_some() {
+                return Err(Error::refusal(
+                    "ST113",
+                    "ST113 Abbreviated Stock Number is already on file",
+                ));
+            }
+            if find(&stores, &abbrev, true)?.is_some() {
+                return Err(Error::refusal(
+                    "ST116",
+                    "ST116 Stock Number is already on file",
+                ));
+            }
+            let mut record = invoices::blank(&stores.connection, "stockctl")?;
+            put(&mut record, "stock_key", number_key.clone());
+            put(&mut record, "stock_abrev_key", abbrev);
+            put(&mut record, "stock_services_flag", "N");
+            put(&mut record, "stock_last_actual_cost", "0.00");
+            for (_, column, places) in MONEY {
+                put(&mut record, column, fixed(Decimal::ZERO, places));
+            }
+            record
+        };
+        for (field, column, width) in [
+            ("description", "stock_desc", 32),
+            ("location", "stock_location", 10),
+            ("supplier1", "stock_supplier_p1", 7),
+            ("supplier2", "stock_supplier_p2", 7),
+            ("supplier3", "stock_supplier_p3", 7),
+        ] {
+            let mut value = input(body, field, text(&record, column), width)?;
             if field.starts_with("supplier") {
-                nullable(value)
-            } else {
-                json!(value)
-            },
-        );
-    }
-    for (name, prefix) in [("salesAnalysisCode", "sa"), ("purchaseAnalysisCode", "pa")] {
-        out.insert(
-            name.into(),
-            nullable(&format!(
-                "{}{}",
-                text(row, &format!("stock_{prefix}_first")),
-                text(row, &format!("stock_{prefix}_second"))
-            )),
-        );
-    }
-    out.insert(
-        "servicesOnly".into(),
-        json!(text(row, "stock_services_flag") == "Y"),
-    );
-    for (field, column) in NUM_FIELDS {
-        out.insert((*field).into(), json!(integer(row, column)));
-    }
-    for (field, column, _, places) in MONEY_FIELDS {
-        out.insert(
-            (*field).into(),
-            json!(format!("{:.*}", *places as usize, number(row, column))),
-        );
-    }
-    out.insert(
-        "lastCost".into(),
-        json!(text(row, "stock_last_actual_cost")),
-    );
-    out.insert(
-        "dateOrdered".into(),
-        iso_day(integer(row, "stock_order_date")),
-    );
-    out.insert("dateDue".into(), iso_day(integer(row, "stock_order_due")));
-    out.insert("periodAdditions".into(), json!(integer(row, "stock_adds")));
-    out.insert(
-        "periodDeductions".into(),
-        json!(integer(row, "stock_deducts")),
-    );
-    out.insert("history".into(),json!((1..=12).map(|m|json!({"month":m,"additions":integer(row,&format!("stock_td_adds__{m:02}")),"deductions":integer(row,&format!("stock_td_deds__{m:02}"))})).collect::<Vec<_>>()));
-    Value::Object(out)
-}
-fn attached(c: &Connection, name: &str) -> bool {
-    c.prepare("PRAGMA database_list")
-        .and_then(|mut s| {
-            s.query_map([], |r| r.get::<_, String>(1))
-                .map(|rs| rs.filter_map(std::result::Result::ok).any(|n| n == name))
-        })
-        .unwrap_or(false)
-}
-fn attach(c: &Connection, s: &AppState, name: &str, write: bool) -> Result<()> {
-    if attached(c, name) {
-        runtime::require_store(&s.data.join(format!("{name}.db")), write)
-    } else {
-        runtime::attach(c, &s.data, name, write)
-    }
-}
-fn stock_store(c: &Connection, s: &AppState, write: bool, op: &str) -> Result<()> {
-    attach(c, s, "stockctl", write).map_err(|e| match op {
-        "create" => e,
-        "amend" | "delete" | "renumber" | "get" | "list" => {
-            refusal("ST106 Stock File not found, nothing to do / S-045 Press Return For Menu")
+                value = supplier_key(&value.to_uppercase())?;
+                if !value.is_empty()
+                    && store::rows(
+                        &stores.connection,
+                        "SELECT purch_key FROM purchled WHERE purch_key=?",
+                        &[&value],
+                    )?
+                    .is_empty()
+                {
+                    return Err(Error::refusal("ST101", "ST101 Supplier not found"));
+                }
+            }
+            put(&mut record, column, value);
         }
-        "report" => refusal("ST301 Stock File not found 35 / S-045 Press Return For Menu"),
-        "cycle" => refusal("ST401 Stock File not found 42 / S-045 Press Return For Menu"),
-        _ => refusal("ST201 Stock File not found 42 / S-045 Press Return For Menu"),
-    })
+        for (field, column) in COUNTS {
+            let value = integer(body, field, number(&record, column), false)?;
+            put(&mut record, column, value);
+        }
+        for (field, prefix, ledger) in [
+            ("purchaseAnalysisCode", "pa", "P"),
+            ("salesAnalysisCode", "sa", "S"),
+        ] {
+            let default = format!(
+                "{}{}",
+                text(&record, &format!("stock_{prefix}_first")),
+                text(&record, &format!("stock_{prefix}_second"))
+            );
+            let value = input(body, field, &default, 2)?.to_lowercase();
+            if !value.is_empty() {
+                let first = &value[..1];
+                let second = value.get(1..).unwrap_or("");
+                if store::rows(
+                    &stores.connection,
+                    "SELECT * FROM analysis WHERE pa_system=? AND pa_first=? AND pa_second=?",
+                    &[&ledger, &first, &second],
+                )?
+                .is_empty()
+                {
+                    return Err(Error::refusal(
+                        if ledger == "P" { "ST111" } else { "ST110" },
+                        if ledger == "P" {
+                            "ST111 Cannot find Purchase Ledger Analysis Code"
+                        } else {
+                            "ST110 Cannot find Sales Ledger Analysis Code"
+                        },
+                    ));
+                }
+                put(&mut record, &format!("stock_{prefix}_system"), ledger);
+            }
+            put(
+                &mut record,
+                &format!("stock_{prefix}_first"),
+                value.get(..1).unwrap_or(""),
+            );
+            put(
+                &mut record,
+                &format!("stock_{prefix}_second"),
+                value.get(1..).unwrap_or(""),
+            );
+        }
+        for (field, column, places) in MONEY {
+            let value = money_input(
+                body,
+                field,
+                amount(&record, column),
+                if field == "stockValue" { 9 } else { 7 },
+                places,
+            )?;
+            put(&mut record, column, fixed(value, places));
+        }
+        if amount(&record, "stock_value") == Decimal::ZERO && number(&record, "stock_held") != 0 {
+            let value =
+                amount(&record, "stock_cost") * Decimal::from(number(&record, "stock_held"));
+            put(&mut record, "stock_value", fixed(packed(value, 9, 2), 2));
+        }
+        for (field, column) in [
+            ("dateOrdered", "stock_order_date"),
+            ("dateDue", "stock_order_due"),
+        ] {
+            let current = number(&record, column);
+            let entered = date_input(body, field, current)?;
+            let day = if key.is_some() && entered == 0 {
+                current
+            } else {
+                entered
+            };
+            put(&mut record, column, day);
+        }
+        let services = boolean(
+            body,
+            "servicesOnly",
+            text(&record, "stock_services_flag") == "Y",
+        )?;
+        put(
+            &mut record,
+            "stock_services_flag",
+            if services { "Y" } else { "N" },
+        );
+        if services {
+            for column in [
+                "stock_construct_bundle",
+                "stock_under_construction",
+                "stock_work_in_progress",
+                "stock_reorder_pnt",
+                "stock_std_reorder",
+                "stock_back_ordered",
+                "stock_on_order",
+                "stock_pre_sales",
+                "stock_order_due",
+                "stock_order_date",
+            ] {
+                put(&mut record, column, 0);
+            }
+            put(&mut record, "stock_construct_item", "");
+            put(&mut record, "stock_value", "0.00");
+        }
+        store::insert(&stores.connection, "stockctl", &record)?;
+        Ok(item_json(&record))
+    })();
+    complete(stores, &sys, result)
 }
-fn find(c: &Connection, key: &str, movement: bool) -> Result<Record> {
-    let key = key.trim_end().to_ascii_uppercase();
-    if key.is_empty() {
+/// Delete an unused stock item, or renumber one without outstanding orders.
+pub fn maintain(data: &Path, key: &str, body: Option<&Value>) -> Result<Value> {
+    if let Some(body) = body {
+        fields(body, &["newStockNumber", "newAbbrev"])?;
+    }
+    let stores = open_write(data, false, false)?;
+    let sys = system(&stores)?;
+    let result = (|| {
+        let null_path = key == "None";
+        let key = key.trim_end().to_uppercase();
+        if key.is_empty() {
+            return Err(Error::refusal("NO_ITEM", ""));
+        }
+        let mut record = find(&stores, &key, false)?.ok_or_else(|| {
+            // The action adapter represents a null path parameter as "None".
+            if null_path {
+                Error::refusal("NO_ITEM", "")
+            } else {
+                Error::refusal("ST114", "ST114 Stock Number not found")
+            }
+        })?;
+        let orders =
+            number(&record, "stock_on_order") != 0 || number(&record, "stock_back_ordered") != 0;
+        if body.is_none() && (orders || number(&record, "stock_held") != 0) {
+            return Err(Error::refusal(
+                "ST107",
+                "ST107 Cannot Delete record as non zero values exist",
+            ));
+        }
+        if body.is_some() && orders {
+            return Err(Error::refusal(
+                "ST109",
+                "ST109 Cannot Renumber record as Order values exist",
+            ));
+        }
+        let result = if let Some(body) = body {
+            let new_key = input(body, "newStockNumber", "", 13)?.to_uppercase();
+            let abbrev = input(body, "newAbbrev", "", 7)?.to_uppercase();
+            if new_key.is_empty() {
+                return Err(Error::refusal("NO_ITEM", ""));
+            }
+            if abbrev.is_empty() {
+                return Err(Error::refusal(
+                    "ST102",
+                    "ST102 Abbreviated Stock number Must be present",
+                ));
+            }
+            if find(&stores, &new_key, false)?.is_some() || find(&stores, &abbrev, true)?.is_some()
+            {
+                return Err(Error::refusal(
+                    "ST117",
+                    "ST117 Stock Number/Abrev No. is already on file",
+                ));
+            }
+            put(&mut record, "stock_key", new_key);
+            put(&mut record, "stock_abrev_key", abbrev);
+            store::insert(&stores.connection, "stockctl", &record)?;
+            stores
+                .connection
+                .execute("DELETE FROM stockctl WHERE stock_key=?", [&key])?;
+            item_json(&record)
+        } else {
+            stores
+                .connection
+                .execute("DELETE FROM stockctl WHERE stock_key=?", [&key])?;
+            Value::Null
+        };
+        Ok(result)
+    })();
+    complete(stores, &sys, result)
+}
+fn lookup(stores: &Stores, reference: &str) -> Result<Record> {
+    if reference.is_empty() {
         return Err(Error::refusal("NO_ITEM", ""));
     }
-    let column = if movement && key.len() <= 7 {
-        "stock_abrev_key"
-    } else {
-        "stock_key"
-    };
-    runtime::one(
-        c,
-        &format!("SELECT * FROM stockctl.stockctl WHERE {column}=?"),
-        &[SqlValue::Text(key.clone())],
-    )?
-    .ok_or_else(|| {
-        if movement {
-            if key.len() <= 7 {
-                refusal("ST203 Abbreviated Stock number not present")
-            } else {
-                refusal("ST214 Stock Number not found")
-            }
+    find(stores, reference, reference.len() <= 7)?.ok_or_else(|| {
+        if reference.len() <= 7 {
+            Error::refusal("ST203", "ST203 Abbreviated Stock number not present")
         } else {
-            Error::refusal("ITEM_NOT_FOUND", "")
+            Error::refusal("ST214", "ST214 Stock Number not found")
         }
     })
 }
-fn all(c: &Connection, abbrev: bool) -> Result<Vec<Record>> {
-    runtime::rows(
-        c,
-        &format!(
-            "SELECT * FROM stockctl.stockctl ORDER BY {}",
-            if abbrev {
-                "stock_abrev_key"
-            } else {
-                "stock_key"
+/// Replace purchase-order information without creating an audit transaction.
+pub fn order(data: &Path, body: &Value) -> Result<Value> {
+    fields(
+        body,
+        &["item", "onOrder", "backOrdered", "dateOrdered", "dateDue"],
+    )?;
+    let reference = input(body, "item", "", 13)?.to_uppercase();
+    let stores = open_write(data, false, true)?;
+    let sys = system(&stores)?;
+    publish(data, "")?;
+    let result = (|| {
+        let mut record = lookup(&stores, &reference)?;
+        if text(&record, "stock_services_flag") == "Y" {
+            return Err(Error::refusal("ST217", "ST217 Services only Product"));
+        }
+        for (field, column) in [
+            ("onOrder", "stock_on_order"),
+            ("backOrdered", "stock_back_ordered"),
+        ] {
+            let value = integer(body, field, number(&record, column), false)?;
+            if value == 999999 {
+                return Err(Error::refusal(
+                    "ST204",
+                    "ST204 Quantity cannot equal or exceed 999,999",
+                ));
             }
+            put(&mut record, column, value);
+        }
+        for (field, column) in [
+            ("dateOrdered", "stock_order_date"),
+            ("dateDue", "stock_order_due"),
+        ] {
+            let day = date_input(body, field, number(&record, column))?;
+            put(&mut record, column, day);
+        }
+        let print = movement_print(&sys, &record, None, "order", Decimal::ZERO, Decimal::ZERO);
+        store::insert(&stores.connection, "stockctl", &record)?;
+        let result = item_json(&record);
+        publish(data, &print)?;
+        Ok(result)
+    })();
+    complete(stores, &sys, result)
+}
+/// Add or deduct stock, preserving truncation, rounding and unsigned counters.
+pub fn movement(data: &Path, body: &Value, addition: bool) -> Result<Value> {
+    fields(
+        body,
+        if addition {
+            &["item", "quantity", "unitCost"]
+        } else {
+            &["item", "quantity"]
+        },
+    )?;
+    let reference = input(body, "item", "", 13)?.to_uppercase();
+    let qty = integer(body, "quantity", 0, true)?;
+    let cost = if addition {
+        money_input(body, "unitCost", Decimal::ZERO, 6, 2)?
+    } else {
+        Decimal::ZERO
+    };
+    let stores = open_write(data, false, true)?;
+    publish(data, "")?;
+    let mut sys = system(&stores)?;
+    let mut record = match lookup(&stores, &reference) {
+        Ok(record) => record,
+        Err(error) => return refused(stores, &error.code, &error.message),
+    };
+    if addition && text(&record, "stock_services_flag") == "Y" {
+        return refused(stores, "ST217", "ST217 Services only Product");
+    }
+    if qty == 0 {
+        return refused(stores, "ZERO_QUANTITY", "");
+    }
+    if qty.abs() == 999999 {
+        return refused(
+            stores,
+            "ST204",
+            "ST204 Quantity cannot equal or exceed 999,999",
+        );
+    }
+    let held = number(&record, "stock_held");
+    let new_qty = held + if addition { qty } else { -qty };
+    if (addition && held + qty.abs() > 999999) || new_qty > 999999 {
+        return refused(
+            stores,
+            "ST205",
+            "ST205 Quantity in Stock cannot exceed 999,999",
+        );
+    }
+    if new_qty < 0 {
+        return refused(
+            stores,
+            "ST206",
+            "ST206 Quantity in Stock cannot be less than zero",
+        );
+    }
+    if text(&record, "stock_services_flag") == "Y" {
+        return refused(stores, "ST217", "ST217 Services only Product");
+    }
+    if addition && cost == Decimal::ZERO {
+        return refused(stores, "UNIT_COST_REQUIRED", "");
+    }
+    let unit = if addition {
+        cost
+    } else {
+        amount(&record, "stock_cost")
+    };
+    let change = Decimal::from(qty) * unit * Decimal::from(if addition { 1 } else { -1 });
+    let change = packed(change, if addition { 8 } else { 9 }, 2);
+    let old = packed(
+        Decimal::from(held + number(&record, "stock_work_in_progress"))
+            * amount(&record, "stock_cost"),
+        8,
+        2,
+    );
+    let original = record.clone();
+    if addition {
+        let value = if (old + change).abs() >= Decimal::from(100000000) {
+            dec("99999999.99")
+        } else {
+            old + change
+        };
+        let average = if new_qty == 0 {
+            Decimal::ZERO
+        } else {
+            (value / Decimal::from(new_qty))
+                .round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero)
+        };
+        put(
+            &mut record,
+            "stock_cost",
+            fixed(packed(average, 6, 4).abs(), 4),
+        );
+        put(&mut record, "stock_value", fixed(value.abs(), 2));
+        put(&mut record, "stock_last_actual_cost", fixed(cost, 2));
+        let back = (number(&record, "stock_back_ordered") + number(&record, "stock_on_order")
+            - qty.abs())
+        .max(0);
+        put(&mut record, "stock_on_order", 0);
+        put(&mut record, "stock_back_ordered", back);
+        if back == 0 {
+            put(&mut record, "stock_order_date", 0);
+            put(&mut record, "stock_order_due", 0);
+        }
+    } else {
+        let value = Decimal::from(new_qty + number(&record, "stock_work_in_progress")) * unit;
+        put(&mut record, "stock_value", fixed(value, 2));
+    }
+    put(&mut record, "stock_held", new_qty);
+    let month = from_days(number(&sys, "run_date")).month();
+    for column in [
+        if addition {
+            "stock_adds"
+        } else {
+            "stock_deducts"
+        }
+        .to_string(),
+        format!(
+            "stock_td_{}__{month:02}",
+            if addition { "adds" } else { "deds" }
         ),
+    ] {
+        let value = (number(&record, &column) + qty).abs();
+        put(&mut record, &column, value);
+    }
+    let ordinal = stores.connection.query_row(
+        "SELECT coalesce(max(ordinal),0)+1 FROM staudit",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    let entry = json!({"ordinal":ordinal,"audit_type":if addition{1}else{2},"audit_invoice_po":0,"audit_cr_for_invoice":0,"audit_stock_key":text(&record,"stock_key"),"audit_desc":text(&record,"stock_desc"),"audit_process_date":uk(number(&sys,"run_date")),"audit_reverse_transaction":i64::from(qty<0),"audit_transaction_qty":qty,"audit_unit_cost":fixed(unit,4),"audit_stock_value_change":fixed(change,2),"audit_no":number(&sys,"stk_audit_no")});
+    store::insert(&stores.connection, "staudit", entry.as_object().unwrap())?;
+    put(&mut sys, "stk_activity_rep_run", 0);
+    store::insert(&stores.connection, "stockctl", &record)?;
+    let print = movement_print(
+        &sys,
+        &original,
+        Some(qty),
+        if addition { "add" } else { "deduct" },
+        unit,
+        change,
+    );
+    let result = json!({"stockNumber":text(&record,"stock_key"),"quantity":qty,"unitCost":fixed(unit,4),"valueChange":fixed(change,2),"item":item_json(&record)});
+    finish(stores, &sys)?;
+    publish(data, &print)?;
+    Ok(result)
+}
+fn audit_entries(stores: &Stores) -> Result<Vec<Record>> {
+    store::rows(
+        &stores.connection,
+        "SELECT * FROM staudit ORDER BY ordinal",
         &[],
     )
 }
-/// Display the stock form or its browser page.
-pub async fn get(
-    State(state): State<Arc<AppState>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let answer = (|| {
-        runtime::validate_code(&key, 13)?;
-        state.stock_enquiry(&headers, |c, _| {
-            stock_store(c, &state, true, "get")?;
-            Ok(form(&find(c, &key, false)?))
-        })
-    })();
-    if web::wants_html(&headers) {
-        web::stock_record(answer).into_response()
-    } else {
-        answer.map(Json).into_response()
-    }
+fn audit_json(entry: &Record) -> Value {
+    let raw = text(entry, "audit_process_date");
+    let day = NaiveDate::parse_from_str(raw, "%d/%m/%Y")
+        .map(|day| json!(day.to_string()))
+        .unwrap_or(Value::Null);
+    json!({"type":match number(entry,"audit_type"){1=>"addition",2=>"deduction",3=>"3",4=>"4",5=>"5",_=>"0"},"stockNumber":text(entry,"audit_stock_key"),"description":text(entry,"audit_desc"),"date":day,"quantity":number(entry,"audit_transaction_qty"),"unitCost":text(entry,"audit_unit_cost"),"valueChange":text(entry,"audit_stock_value_change"),"reversal":number(entry,"audit_reverse_transaction")==1})
 }
-/// Browse stock in primary-key order.
-pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>> {
-    state.stock_enquiry(&headers, |c, _| {
-        stock_store(c, &state, true, "list")?;
-        Ok(Json(
-            json!({"items":all(c,false)?.iter().map(form).collect::<Vec<_>>()}),
-        ))
-    })
-}
-fn empty_stock(c: &Connection) -> Result<Record> {
-    let cols = runtime::rows(c, "PRAGMA stockctl.table_info(stockctl)", &[])?;
-    let mut row = Record::new();
-    for col in cols {
-        let name = text(&col, "name");
-        row.insert(
-            name.into(),
-            if text(&col, "type") == "INTEGER" {
-                json!(0)
-            } else {
-                json!("")
-            },
-        );
-    }
-    for (_, column, _, places) in MONEY_FIELDS {
-        row.insert(
-            (*column).into(),
-            json!(format!("{:.*}", *places as usize, 0.0)),
-        );
-    }
-    row.insert("stock_last_actual_cost".into(), json!("0.00"));
-    row.insert("stock_services_flag".into(), json!("N"));
-    Ok(row)
-}
-fn edit(c: &Connection, system: &Record, row: &mut Record, input: &Record) -> Result<()> {
-    for (field, column, _) in TEXT_FIELDS {
-        if column.is_empty() {
-            continue;
-        }
-        if let Some(value) = input.get(*field) {
-            let value = value.as_str().unwrap_or("").trim_end();
-            row.insert(
-                (*column).into(),
-                json!(if matches!(
-                    *field,
-                    "stockNumber" | "abbrev" | "supplier1" | "supplier2" | "supplier3"
-                ) {
-                    value.to_ascii_uppercase()
-                } else {
-                    value.to_string()
-                }),
-            );
-        }
-    }
-    for (field, column) in NUM_FIELDS {
-        if let Some(value) = input.get(*field) {
-            row.insert(
-                (*column).into(),
-                json!(numeric(value, 6, 0, false)?.mantissa() as i64),
-            );
-        }
-    }
-    for (field, column, _, places) in MONEY_FIELDS {
-        if let Some(value) = input.get(*field) {
-            money(
-                row,
-                column,
-                numeric(value, 9, *places, false)?,
-                *places as usize,
-            );
-        }
-    }
-    for (field, prefix, ledger) in [
-        ("purchaseAnalysisCode", "pa", "P"),
-        ("salesAnalysisCode", "sa", "S"),
-    ] {
-        if let Some(value) = input.get(field) {
-            let code = value.as_str().unwrap_or("").trim_end().to_ascii_lowercase();
-            row.insert(
-                format!("stock_{prefix}_system"),
-                json!(if code.is_empty() { "" } else { ledger }),
-            );
-            row.insert(
-                format!("stock_{prefix}_first"),
-                json!(code.get(..1).unwrap_or("")),
-            );
-            row.insert(
-                format!("stock_{prefix}_second"),
-                json!(code.get(1..).unwrap_or("")),
-            );
-        }
-    }
-    for suffix in ["p1", "p2", "p3"] {
-        let column = format!("stock_supplier_{suffix}");
-        let mut key = text(row, &column).to_string();
-        if !key.is_empty() && key.len() < 7 {
-            key = crate::customers::checked_code(&key)
-                .ok_or_else(|| refusal("ST103 Abbreviated Stock number Invalid"))?;
-            row.insert(column, json!(key));
-        }
-        if !key.is_empty()
-            && runtime::one(
-                c,
-                "SELECT * FROM purchled.purchled WHERE purch_key=?",
-                &[SqlValue::Text(key)],
-            )?
-            .is_none()
-        {
-            return Err(refusal("ST101 Supplier not found"));
-        }
-    }
-    for (prefix, ledger, message) in [
-        ("pa", "P", "ST111 Cannot find Purchase Ledger Analysis Code"),
-        ("sa", "S", "ST110 Cannot find Sales Ledger Analysis Code"),
-    ] {
-        let first = text(row, &format!("stock_{prefix}_first"));
-        let second = text(row, &format!("stock_{prefix}_second"));
-        if !first.is_empty()
-            && runtime::one(
-                c,
-                "SELECT * FROM analysis.analysis WHERE pa_system=? AND pa_first=? AND pa_second=?",
-                &[
-                    SqlValue::Text(ledger.into()),
-                    SqlValue::Text(first.into()),
-                    SqlValue::Text(second.into()),
-                ],
-            )?
-            .is_none()
-        {
-            return Err(refusal(message));
-        }
-    }
-    for (field, column) in [
-        ("dateOrdered", "stock_order_date"),
-        ("dateDue", "stock_order_due"),
-    ] {
-        if let Some(value) = input.get(field) {
-            let value = value.as_str().unwrap_or("");
-            let day = if value.is_empty() {
-                0
-            } else {
-                date_number(value).ok_or_else(|| refusal("ST005 Invalid Date"))?
-            };
-            row.insert(column.into(), json!(day));
-        }
-    }
-    if let Some(value) = input.get("servicesOnly") {
-        row.insert(
-            "stock_services_flag".into(),
-            json!(if value.as_bool() == Some(true) {
-                "Y"
-            } else {
-                "N"
-            }),
-        );
-    }
-    if integer(system, "stk_averaging") == 1
-        && number(row, "stock_value").is_zero()
-        && !number(row, "stock_cost").is_zero()
-        && integer(row, "stock_held") != 0
-    {
-        let value = trunc(
-            number(row, "stock_cost") * Decimal::from(integer(row, "stock_held")),
-            2,
-        ) % Decimal::from(1_000_000_000);
-        money(row, "stock_value", value, 2);
-    }
-    if text(row, "stock_services_flag") == "Y" {
-        for col in [
-            "stock_construct_bundle",
-            "stock_under_construction",
-            "stock_work_in_progress",
-            "stock_reorder_pnt",
-            "stock_std_reorder",
-            "stock_back_ordered",
-            "stock_on_order",
-            "stock_pre_sales",
-            "stock_order_due",
-            "stock_order_date",
-        ] {
-            row.insert(col.into(), json!(0));
-        }
-        row.insert("stock_construct_item".into(), json!(""));
-        row.insert("stock_value".into(), json!("0.00"));
-    }
-    Ok(())
-}
-fn maintenance_stores(c: &Connection, state: &AppState, op: &str) -> Result<()> {
-    attach(c, state, "purchled", false).map_err(|_| {
-        refusal(if op == "create" {
-            "ST104 Purchase Ledger not yet set up, Aborting / S-045 Press Return For Menu"
-        } else {
-            "ST105 Purchase Ledger File not found, Aborting / S-045 Press Return For Menu"
-        })
-    })?;
-    stock_store(c, state, true, op)?;
-    attach(c, state, "analysis", false).map_err(|_| {
-        refusal("ST112 Analysis File not found, Aborting / S-045 Press Return For Menu")
-    })
-}
-/// Create an item with supplier and analysis validation.
-pub async fn create(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    validate(&input, "create")?;
-    state.stock(&headers, |c, system| {
-        maintenance_stores(c, &state, "create")?;
-        runtime::atomic(c, || {
-            let key = text(&input, "stockNumber").trim_end().to_ascii_uppercase();
-            let abbrev = text(&input, "abbrev").trim_end().to_ascii_uppercase();
-            if key.is_empty() {
-                return Err(Error::refusal("NO_ITEM", ""));
-            }
-            if abbrev.is_empty() {
-                return Err(refusal("ST102 Abbreviated Stock number Must be present"));
-            }
-            if runtime::one(
-                c,
-                "SELECT stock_key FROM stockctl.stockctl WHERE stock_key=?",
-                &[SqlValue::Text(key)],
-            )?
-            .is_some()
-            {
-                return Err(refusal("ST113 Abbreviated Stock Number is already on file"));
-            }
-            if runtime::one(
-                c,
-                "SELECT stock_key FROM stockctl.stockctl WHERE stock_abrev_key=?",
-                &[SqlValue::Text(abbrev)],
-            )?
-            .is_some()
-            {
-                return Err(refusal("ST116 Stock Number is already on file"));
-            }
-            let mut row = empty_stock(c)?;
-            edit(c, system, &mut row, &input)?;
-            runtime::save(c, "stockctl.stockctl", &row, true, "stock_key")?;
-            Ok(Json(form(&row)))
-        })
-    })
-}
-/// Amend a form without changing accumulated history.
-pub async fn amend(
-    State(state): State<Arc<AppState>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    validate(&input, "amend")?;
-    runtime::validate_code(&key, 13)?;
-    state.stock(&headers, |c, system| {
-        maintenance_stores(c, &state, "amend")?;
-        runtime::atomic(c, || {
-            let mut row =
-                find(c, &key, false).map_err(|_| refusal("ST114 Stock Number not found"))?;
-            edit(c, system, &mut row, &input)?;
-            runtime::save(c, "stockctl.stockctl", &row, false, "stock_key")?;
-            Ok(Json(form(&row)))
-        })
-    })
-}
-/// Delete only items with no held or ordered quantity.
-pub async fn delete(
-    State(state): State<Arc<AppState>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<Value>> {
-    runtime::validate_code(&key, 13)?;
-    state.stock(&headers, |c, _| {
-        stock_store(c, &state, true, "delete")?;
-        runtime::atomic(c, || {
-            let row = find(c, &key, false).map_err(|_| refusal("ST114 Stock Number not found"))?;
-            if ["stock_held", "stock_on_order", "stock_back_ordered"]
-                .iter()
-                .any(|f| integer(&row, f) != 0)
-            {
-                return Err(refusal(
-                    "ST107 Cannot Delete record as non zero values exist",
-                ));
-            }
-            c.execute(
-                "DELETE FROM stockctl.stockctl WHERE stock_key=?",
-                [text(&row, "stock_key")],
-            )?;
-            Ok(Json(Value::Null))
-        })
-    })
-}
-/// Atomically replace both keys while retaining the entire record.
-pub async fn renumber(
-    State(state): State<Arc<AppState>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    validate(&input, "renumber")?;
-    runtime::validate_code(&key, 13)?;
-    state.stock(&headers, |c, _| {
-        stock_store(c, &state, true, "renumber")?;
-        runtime::atomic(c, || {
-            let mut row =
-                find(c, &key, false).map_err(|_| refusal("ST114 Stock Number not found"))?;
-            if integer(&row, "stock_on_order") != 0 || integer(&row, "stock_back_ordered") != 0 {
-                return Err(refusal(
-                    "ST109 Cannot Renumber record as Order values exist",
-                ));
-            }
-            let new = text(&input, "newStockNumber")
-                .trim_end()
-                .to_ascii_uppercase();
-            let abbrev = text(&input, "newAbbrev").trim_end().to_ascii_uppercase();
-            if new.is_empty() {
-                return Err(Error::refusal("NO_ITEM", ""));
-            }
-            if abbrev.is_empty() {
-                return Err(refusal("ST102 Abbreviated Stock number Must be present"));
-            }
-            if runtime::one(
-                c,
-                "SELECT stock_key FROM stockctl.stockctl WHERE stock_key=? OR stock_abrev_key=?",
-                &[SqlValue::Text(new.clone()), SqlValue::Text(abbrev.clone())],
-            )?
-            .is_some()
-            {
-                return Err(refusal("ST117 Stock Number/Abrev No. is already on file"));
-            }
-            c.execute(
-                "DELETE FROM stockctl.stockctl WHERE stock_key=?",
-                [text(&row, "stock_key")],
-            )?;
-            row.insert("stock_key".into(), json!(new));
-            row.insert("stock_abrev_key".into(), json!(abbrev));
-            runtime::save(c, "stockctl.stockctl", &row, true, "stock_key")?;
-            Ok(Json(form(&row)))
-        })
-    })
-}
-fn movement_stores(c: &Connection, state: &AppState, system: &Record, write: bool) -> Result<()> {
-    stock_store(c, state, true, "movement")?;
-    if integer(system, "stk_audit_used") == 1 {
-        attach(c, state, "staudit", write).map_err(|_| {
-            let status = if state.data.join("staudit.db").exists() {
-                "37"
-            } else {
-                "05"
-            };
-            refusal(&format!(
-                "ST202 Audit File not found {status} / S-045 Press Return For Menu"
-            ))
-        })?;
-    }
-    Ok(())
-}
-async fn movement(
-    state: Arc<AppState>,
-    headers: HeaderMap,
-    input: Record,
-    add: bool,
-) -> Result<Json<Value>> {
-    validate(&input, if add { "add" } else { "deduct" })?;
-    state.stock(&headers, |connection, system| {
-        movement_stores(connection, &state, system, true)?;
-        stock_print::empty(&state.data)?;
-        let result = runtime::atomic(connection, || {
-            connection.execute("UPDATE system SET file_status__10=1 WHERE slot=1", [])?;
-            let mut row = find(connection, text(&input, "item"), true)?;
-            let quantity = number(&input, "quantity").mantissa() as i64;
-            if add && text(&row, "stock_services_flag") == "Y" {
-                return Err(refusal("ST217 Services only Product"));
-            }
-            if quantity == 0 { return Err(Error::refusal("ZERO_QUANTITY", "")); }
-            if quantity.abs() > 999998 { return Err(refusal("ST204 Quantity cannot equal or exceed 999,999")); }
-            let held = integer(&row, "stock_held");
-            if (add || quantity < 0) && held + quantity.abs() > 999999 {
-                return Err(refusal("ST205 Quantity in Stock cannot exceed 999,999"));
-            }
-            let new_held = held + if add { quantity } else { -quantity };
-            if new_held < 0 { return Err(refusal("ST206 Quantity in Stock cannot be less than zero")); }
-            if !add && text(&row, "stock_services_flag") == "Y" {
-                return Err(refusal("ST217 Services only Product"));
-            }
-            let cost = if add { number(&input, "unitCost") } else { number(&row, "stock_cost") };
-            if add && cost.is_zero() { return Err(Error::refusal("UNIT_COST_REQUIRED", "")); }
-            let value = trunc(Decimal::from(quantity) * cost * Decimal::from(if add { 1 } else { -1 }), 2);
-            let mut audit = json!({
-                "audit_type": if add {1} else {2}, "audit_invoice_po": 0,
-                "audit_cr_for_invoice": 0, "audit_stock_key": row["stock_key"],
-                "audit_desc": row["stock_desc"], "audit_process_date": display_day(integer(system,"run_date")),
-                "audit_reverse_transaction": if quantity < 0 {1} else {0},
-                "audit_transaction_qty": quantity, "audit_unit_cost": format!("{cost:.4}"),
-                "audit_stock_value_change": format!("{value:.2}"), "audit_no": integer(system,"stk_audit_no")
-            }).as_object().unwrap().clone();
-            if integer(system, "stk_audit_used") == 1 {
-                let ordinal: i64 = connection.query_row("SELECT coalesce(max(ordinal),0)+1 FROM staudit.staudit", [], |record| record.get(0))?;
-                audit.insert("ordinal".into(), json!(ordinal));
-                runtime::save(connection, "staudit.staudit", &audit, true, "ordinal")?;
-                connection.execute("UPDATE system SET stk_activity_rep_run=0 WHERE slot=1", [])?;
-            }
-            let old_row = row.clone();
-            row.insert("stock_held".into(), json!(new_held));
-            if add {
-                let old_value = trunc(Decimal::from(held + integer(&row,"stock_work_in_progress")) * number(&row,"stock_cost"), 2);
-                let new_value = (old_value + value).min(Decimal::from_str("99999999.99").unwrap());
-                let new_cost = if new_held == 0 { Decimal::ZERO } else {
-                    (new_value / Decimal::from(new_held)).round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero)
-                };
-                money(&mut row, "stock_last_actual_cost", cost, 2);
-                money(&mut row, "stock_cost", new_cost, 4);
-                money(&mut row, "stock_value", new_value, 2);
-                let back = (integer(&row,"stock_back_ordered") + integer(&row,"stock_on_order") - quantity.abs()).max(0);
-                row.insert("stock_on_order".into(), json!(0));
-                row.insert("stock_back_ordered".into(), json!(back));
-                if back == 0 {
-                    row.insert("stock_order_date".into(), json!(0));
-                    row.insert("stock_order_due".into(), json!(0));
-                }
-            } else {
-                let value = trunc(Decimal::from(new_held + integer(&row,"stock_work_in_progress")) * cost, 2);
-                money(&mut row, "stock_value", value, 2);
-            }
-            let month = iso_day(integer(system,"run_date")).as_str()
-                .and_then(|value| NaiveDate::parse_from_str(value,"%Y-%m-%d").ok()).map(|date| date.month()).unwrap_or(1);
-            for field in [if add {"stock_adds".to_string()} else {"stock_deducts".to_string()}, format!("stock_td_{}__{month:02}", if add {"adds"} else {"deds"})] {
-                // An unsigned COBOL receiving field loses the sign, rather than wrapping negative totals.
-                let count = (integer(&row,&field) + quantity).abs() % 100_000_000;
-                row.insert(field, json!(count));
-            }
-            runtime::save(connection,"stockctl.stockctl",&row,false,"stock_key")?;
-            Ok((json!({"stockNumber":text(&row,"stock_key"),"quantity":quantity,"unitCost":format!("{cost:.4}"),"valueChange":format!("{value:.2}"),"item":form(&row)}),old_row,audit))
-        });
-        let (answer, old_row, audit) = match result {
-            Ok(answer) => answer,
-            Err(error) => {
-                if matches!(error.code.as_str(), "ZERO_QUANTITY" | "UNIT_COST_REQUIRED" | "NO_ITEM" | "ST203" | "ST204" | "ST205" | "ST206" | "ST214" | "ST217") {
-                    connection.execute("UPDATE system SET file_status__10=1 WHERE slot=1", [])?;
-                }
-                return Err(error);
-            }
-        };
-        stock_print::movement(&state.data,system,&old_row,&audit,if add {"add"} else {"deduct"})?;
-        Ok(Json(answer))
-    })
-}
-/// Receive stock and recompute its weighted average cost.
-pub async fn addition(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    movement(state, headers, runtime::body(body)?, true).await
-}
-/// Deduct stock at its current average cost.
-pub async fn deduction(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    movement(state, headers, runtime::body(body)?, false).await
-}
-/// Maintain ordered quantities and dates without changing stock held.
-pub async fn order(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    validate(&input, "order")?;
-    state.stock(&headers, |c, system| {
-        movement_stores(c, &state, system, true)?;
-        c.execute("UPDATE system SET file_status__10=1 WHERE slot=1", [])?;
-        stock_print::empty(&state.data)?;
-        runtime::atomic(c, || {
-            let mut row = find(c, text(&input, "item"), true)?;
-            if text(&row, "stock_services_flag") == "Y" {
-                return Err(refusal("ST217 Services only Product"));
-            }
-            let qty = if input.contains_key("onOrder") {
-                number(&input, "onOrder").mantissa() as i64
-            } else {
-                integer(&row, "stock_on_order")
-            };
-            if qty == 0 {
-                return Err(Error::refusal("ZERO_QUANTITY", ""));
-            }
-            if qty >= 999999 {
-                return Err(refusal("ST204 Quantity cannot equal or exceed 999,999"));
-            }
-            row.insert("stock_on_order".into(), json!(qty));
-            for (field, column) in [
-                ("dateOrdered", "stock_order_date"),
-                ("dateDue", "stock_order_due"),
-            ] {
-                if let Some(value) = input.get(field) {
-                    let value = value.as_str().unwrap_or("");
-                    let day = if value.is_empty() {
-                        0
-                    } else {
-                        date_number(value).ok_or_else(|| refusal("ST005 Invalid Date"))?
-                    };
-                    row.insert(column.into(), json!(day));
-                }
-            }
-            if input.contains_key("backOrdered") {
-                let qty = number(&input, "backOrdered").mantissa() as i64;
-                if qty >= 999999 {
-                    return Err(refusal("ST204 Quantity cannot equal or exceed 999,999"));
-                }
-                row.insert("stock_back_ordered".into(), json!(qty));
-            }
-            runtime::save(c, "stockctl.stockctl", &row, false, "stock_key")?;
-            let audit = json!({"audit_transaction_qty":qty})
-                .as_object()
-                .unwrap()
-                .clone();
-            stock_print::movement(&state.data, system, &row, &audit, "order")?;
-            Ok(Json(form(&row)))
-        })
-    })
-}
-fn audit_rows(c: &Connection) -> Result<Vec<Record>> {
-    runtime::rows(c, "SELECT * FROM staudit.staudit ORDER BY ordinal", &[])
-}
-fn audit_date(date: &str) -> Value {
-    NaiveDate::parse_from_str(date, "%d/%m/%Y")
-        .map(|d| json!(d.format("%Y-%m-%d").to_string()))
-        .unwrap_or(Value::Null)
-}
-/// Read audit records in sequential-file order.
-pub async fn audit(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>> {
-    state.stock_enquiry(&headers,|c,system|{attach(c,&state,"staudit",false)?;let entries=audit_rows(c)?.iter().filter(|r|integer(r,"audit_type")!=0).map(|r|json!({"type":match integer(r,"audit_type"){1=>"addition".to_string(),2=>"deduction".to_string(),kind=>kind.to_string()},"stockNumber":text(r,"audit_stock_key"),"description":text(r,"audit_desc"),"date":audit_date(text(r,"audit_process_date")),"quantity":integer(r,"audit_transaction_qty"),"unitCost":text(r,"audit_unit_cost"),"valueChange":text(r,"audit_stock_value_change"),"reversal":integer(r,"audit_reverse_transaction")==1})).collect::<Vec<_>>();Ok(Json(json!({"batch":integer(system,"stk_audit_no"),"entries":entries})))})
-}
-/// Print both audit runs and optionally clear records and advance the batch.
-pub async fn period_end(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    validate(&input, "period")?;
-    let clear = input
-        .get("clearAudit")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    state.stock(&headers,|c,system|{movement_stores(c,&state,system,clear)?;runtime::atomic(c,||{let rows=audit_rows(c)?;let mut additions=Vec::new();let mut deductions=Vec::new();let mut add=Decimal::ZERO;let mut ded=Decimal::ZERO;for row in &rows{let kind=integer(row,"audit_type");if kind==0{continue;}let value=number(row,"audit_stock_value_change");let mut out=json!({"date":audit_date(text(row,"audit_process_date")),"stockNumber":text(row,"audit_stock_key"),"description":text(row,"audit_desc"),"quantity":integer(row,"audit_transaction_qty"),"valueChange":format!("{value:.2}")});if kind==1||kind==4{add+=value;out["unitCost"]=json!(format!("{:.2}",trunc(number(row,"audit_unit_cost"),2)));additions.push(out);}else{ded+=value;deductions.push(out);}}stock_print::period(&state.data,system,&rows,add,ded)?;c.execute("UPDATE system SET stk_activity_rep_run=1,file_status__10=1 WHERE slot=1",[])?;if clear{c.execute("DELETE FROM staudit.staudit",[])?;c.execute("UPDATE system SET stk_audit_no=CASE WHEN stk_audit_no>=99999 THEN 1 ELSE stk_audit_no+1 END WHERE slot=1",[])?;}Ok(Json(json!({"batch":integer(system,"stk_audit_no"),"additions":additions,"deductions":deductions,"totalAdditions":format!("{add:.2}"),"totalDeductions":format!("{ded:.2}"),"netChange":format!("{:.2}",add+ded),"auditCleared":clear})))})})
-}
-pub fn year_totals(row: &Record) -> (i64, i64) {
-    (
-        (1..=12)
-            .map(|m| integer(row, &format!("stock_td_adds__{m:02}")))
-            .sum(),
-        (1..=12)
-            .map(|m| integer(row, &format!("stock_td_deds__{m:02}")))
-            .sum(),
+/// Read the sequential audit trail without changing stores.
+pub fn audit(data: &Path) -> Result<Value> {
+    let stores = Stores::open(data, &[("system", false), ("staudit", false)])?;
+    let sys = system(&stores)?;
+    Ok(
+        json!({"batch":number(&sys,"stk_audit_no"),"entries":audit_entries(&stores)?.iter().map(audit_json).collect::<Vec<_>>()}),
     )
 }
-/// Print valuation, reorder or activity using the requested key range.
-pub async fn report(
-    State(state): State<Arc<AppState>>,
-    Path(kind): Path<String>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    validate(&input, "report")?;
-    if !matches!(kind.as_str(), "valuation" | "reorder" | "activity") {
-        return Err(Error::validation("Unknown report"));
+/// Print audit totals and optionally clear the trail, advancing its batch number.
+pub fn period_end(data: &Path, body: &Value) -> Result<Value> {
+    fields(body, &["clearAudit"])?;
+    let clear = boolean(body, "clearAudit", false)?;
+    let stores = open_write(data, false, true)?;
+    let mut sys = system(&stores)?;
+    let batch = number(&sys, "stk_audit_no");
+    let entries = audit_entries(&stores)?;
+    let mut adds = Vec::new();
+    let mut deds = Vec::new();
+    let mut total_add = Decimal::ZERO;
+    let mut total_ded = Decimal::ZERO;
+    for entry in &entries {
+        let addition = [1, 4].contains(&number(entry, "audit_type"));
+        let item = audit_json(entry);
+        let mut value = json!({"date":item["date"],"stockNumber":item["stockNumber"],"description":item["description"],"quantity":item["quantity"],"valueChange":item["valueChange"]});
+        if addition {
+            value["unitCost"] = json!(fixed(amount(entry, "audit_unit_cost"), 2));
+            total_add += amount(entry, "audit_stock_value_change");
+            adds.push(value);
+        } else {
+            total_ded += amount(entry, "audit_stock_value_change");
+            deds.push(value);
+        }
     }
-    state.stock(&headers,|c,system|{stock_store(c,&state,false,"report")?;let from=text(&input,"fromStockNumber").to_ascii_uppercase();let to=text(&input,"toStockNumber").to_ascii_uppercase();let low=text(&input,"fromAbbrev").to_ascii_uppercase();let high=text(&input,"toAbbrev").to_ascii_uppercase();let partial=!from.is_empty()||!to.is_empty()||!low.is_empty()||!high.is_empty();
-        let error=if(!from.is_empty()||!to.is_empty())&&(!low.is_empty()||!high.is_empty()){Some("ST304 You cannot specify both Stock AND Abrev numbers")}else if !from.is_empty()&&!to.is_empty()&&from>to{Some("ST307 Stock From MUST be less than Stock To")}else if !low.is_empty()&&!high.is_empty()&&low>high{Some("ST308 Abrev From MUST be less than Abrev To")}else{None};if let Some(message)=error{return Err(refusal(&format!("{message} / S-015 Press Return To Continue")));}
-        let ab=(!low.is_empty()||!high.is_empty())||!partial;let mut rows=all(c,ab)?;stock_print::empty(&state.data)?;
-        if !from.is_empty()&&!rows.iter().any(|r|text(r,"stock_key")>=from.as_str()){return Err(refusal("ST306 Stock Number not found / S-015 Press Return To Continue"));}
-        if !low.is_empty()&&!rows.iter().any(|r|text(r,"stock_abrev_key")>=low.as_str()){return Err(refusal("ST305 Abbreviated Stock number not present / S-015 Press Return To Continue"));}
-        let upper=if high.is_empty(){String::new()}else{format!("{high}{}","z".repeat(7-high.len()))};let lower=if !low.is_empty()&&low.len()<7{format!("{low:<6}0")}else{low.clone()};let selection=if text(&input,"selection").is_empty(){"all"}else{text(&input,"selection")};if !matches!(selection,"all"|"understocked"|"out-of-stock"|"on-order"|"current-period"|"to-date"){return Err(Error::validation("Invalid selection"));}
-        rows.retain(|r|{let key=text(r,"stock_key");let abbrev=text(r,"stock_abrev_key");if(!from.is_empty()&&key<from.as_str())||(!to.is_empty()&&key>to.as_str())||(!lower.is_empty()&&abbrev<lower.as_str())||(!upper.is_empty()&&abbrev>upper.as_str()){return false;}
-        if kind=="reorder"{if selection!="all"&&text(r,"stock_services_flag")=="Y"{return false;}match selection{"understocked"=>integer(r,"stock_held")<=integer(r,"stock_reorder_pnt"),"out-of-stock"=>integer(r,"stock_held")==0,"on-order"=>["stock_on_order","stock_back_ordered","stock_order_date","stock_order_due"].iter().any(|f|integer(r,f)!=0),_=>true}}else if kind=="activity"{match selection{"current-period"=>integer(r,"stock_adds")!=0||integer(r,"stock_deducts")!=0,"to-date"=>(1..=12).any(|m|integer(r,&format!("stock_td_adds__{m:02}"))!=0||integer(r,&format!("stock_td_deds__{m:02}"))!=0),_=>true}}else{true}});
-        if rows.is_empty()&&partial{return Err(refusal(if ab{"ST303 There were no Abrev Stock numbers within the specified range"}else{"ST302 There were no Stock numbers within the specified range"}));}
-        let mut items=Vec::new();let mut total=Decimal::ZERO;for row in &rows{let mut item=json!({"abbrev":text(row,"stock_abrev_key"),"stockNumber":text(row,"stock_key"),"description":text(row,"stock_desc"),"quantityHeld":integer(row,"stock_held")});let object=item.as_object_mut().unwrap();if kind=="valuation"{for(field,column)in[("averageCost","stock_cost"),("lastCost","stock_last_actual_cost"),("stockValue","stock_value"),("retailPrice","stock_retail")]{object.insert(field.into(),json!(text(row,column)));}total+=number(row,"stock_value");}
-        else if kind=="reorder"{object.insert("status".into(),nullable(match stock_print::reorder_flag(row){"U"=>"understocked","0"=>"out-of-stock",_=>""}));object.insert("supplier".into(),nullable(text(row,"stock_supplier_p1")));for(field,column)in[("reorderPoint","stock_reorder_pnt"),("reorderQuantity","stock_std_reorder"),("onOrder","stock_on_order"),("backOrdered","stock_back_ordered")]{object.insert(field.into(),json!(integer(row,column)));}object.insert("averageCost".into(),json!(format!("{:.2}",trunc(number(row,"stock_cost"),2))));object.insert("dateOrdered".into(),iso_day(integer(row,"stock_order_date")));object.insert("dateDue".into(),iso_day(integer(row,"stock_order_due")));}
-        else{object.insert("description".into(),json!(text(row,"stock_desc").chars().take(28).collect::<String>().trim_end()));object.insert("retailPrice".into(),json!(text(row,"stock_retail")));object.insert("averageCost".into(),json!(format!("{:.2}",trunc(number(row,"stock_cost"),2))));object.insert("stockValue".into(),json!(text(row,"stock_value")));let adds=integer(row,"stock_adds");let deds=integer(row,"stock_deducts");let(ya,yd)=if selection=="all"&&!partial{(0,0)}else{year_totals(row)};for(field,value)in[("periodAdditions",adds),("periodDeductions",deds),("periodNet",adds-deds),("toDateAdditions",ya),("toDateDeductions",yd),("toDateNet",ya-yd)]{object.insert(field.into(),json!(value));}}items.push(item);}
-        stock_print::report(&state.data,system,&kind,&input,&rows)?;let mut result=json!({"items":items});if kind=="valuation"{result["totalValue"]=json!(format!("{total:.2}"));}Ok(Json(result))
-    })
+    let print = audit_print(&sys, &entries, total_add, total_ded);
+    put(&mut sys, "stk_activity_rep_run", 1);
+    if clear {
+        stores.connection.execute("DELETE FROM staudit", [])?;
+        put(
+            &mut sys,
+            "stk_audit_no",
+            if batch >= 99999 { 1 } else { batch + 1 },
+        );
+    }
+    let result = json!({"batch":batch,"additions":adds,"deductions":deds,"totalAdditions":fixed(total_add,2),"totalDeductions":fixed(total_ded,2),"netChange":fixed(total_add+total_ded,2),"auditCleared":clear});
+    publish(data, &print)?;
+    finish(stores, &sys)?;
+    Ok(result)
 }
-/// Clear period/year counters after the prerequisite audit run.
-pub async fn cycle(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    validate(&input, "cycle")?;
-    let period = input
-        .get("clearPeriod")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let year = input
-        .get("clearYear")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    state.stock(&headers, |c, system| {
-        if !period && !year {
-            return Ok(Json(json!({"clearedPeriod":false,"clearedYear":false})));
-        }
-        if integer(system, "stk_activity_rep_run") == 0 {
-            return Err(Error::refusal(
-                "S-045",
-                "You have NOT run audit reports / S-045 Press Return For Menu",
-            ));
-        }
-        stock_store(c, &state, true, "cycle")?;
-        runtime::atomic(c, || {
-            for mut row in all(c, false)? {
-                for (field, value) in row.iter_mut() {
-                    if (period
-                        && matches!(
-                            field.as_str(),
-                            "stock_adds" | "stock_deducts" | "stock_wip_adds" | "stock_wip_deds"
-                        ))
-                        || (year && field.starts_with("stock_td_"))
-                    {
-                        *value = json!(0);
+/// Clear current-period and/or year counters only after the audit reports.
+pub fn cycle(data: &Path, body: &Value) -> Result<Value> {
+    fields(body, &["clearPeriod", "clearYear"])?;
+    let period = boolean(body, "clearPeriod", false)?;
+    let year = boolean(body, "clearYear", false)?;
+    let stores = open_write(data, false, false)?;
+    let sys = system(&stores)?;
+    if (period || year) && number(&sys, "stk_activity_rep_run") == 0 {
+        return Err(Error::refusal(
+            "S-045",
+            "You have NOT run audit reports / S-045 Press Return For Menu",
+        ));
+    }
+    if period || year {
+        for mut record in all(&stores, "stock_key")? {
+            if period {
+                for field in [
+                    "stock_adds",
+                    "stock_deducts",
+                    "stock_wip_adds",
+                    "stock_wip_deds",
+                ] {
+                    put(&mut record, field, 0);
+                }
+            }
+            if year {
+                for month in 1..=12 {
+                    for field in ["adds", "deds", "wip_adds", "wip_deds"] {
+                        put(&mut record, &format!("stock_td_{field}__{month:02}"), 0);
                     }
                 }
-                runtime::save(c, "stockctl.stockctl", &row, false, "stock_key")?;
             }
-            Ok(Json(json!({"clearedPeriod":period,"clearedYear":year})))
-        })
-    })
+            store::insert(&stores.connection, "stockctl", &record)?;
+        }
+    }
+    finish(stores, &sys)?;
+    Ok(json!({"clearedPeriod":period,"clearedYear":year}))
 }
-/// Read the persisted business date.
-pub async fn business_date(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<Value>> {
-    state.stock_enquiry(&headers, |_, system| {
-        Ok(Json(json!({"date":iso_day(integer(system,"run_date"))})))
-    })
+fn cell(line: &mut [u8], offset: usize, width: usize, raw: &str) {
+    for (index, byte) in raw.bytes().take(width).enumerate() {
+        if offset + index < line.len() {
+            line[offset + index] = byte;
+        }
+    }
 }
-/// Validate a Gregorian date and persist its maps04 day number.
-pub async fn set_business_date(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    validate(&input, "date")?;
-    state.stock(&headers, |c, _| {
-        let day = date_number(text(&input, "date")).ok_or_else(|| refusal("ST005 Invalid Date"))?;
-        runtime::atomic(c, || {
-            c.execute("UPDATE system SET run_date=? WHERE slot=1", [day])?;
-            Ok(Json(json!({"date":iso_day(day)})))
+fn row(cells: &[(usize, usize, String)]) -> String {
+    let mut line = vec![b' '; 132];
+    for (offset, width, raw) in cells {
+        cell(&mut line, *offset, *width, raw);
+    }
+    String::from_utf8(line).unwrap()
+}
+fn line(out: &mut String, raw: &str, advance: usize) {
+    out.push_str(&"\n".repeat(advance));
+    out.push_str(&format!("{raw:132}"));
+}
+fn edited(value: Decimal, width: usize, places: u32, sign: bool, comma: bool) -> String {
+    let mut raw = fixed(value.abs(), places);
+    if comma {
+        let point = raw.find('.').unwrap_or(raw.len());
+        if point > 3 {
+            raw.insert(point - 3, ',');
+        }
+    }
+    if sign {
+        raw.push(if value < Decimal::ZERO { '-' } else { ' ' });
+    }
+    format!("{raw:>width$}")
+}
+fn count(value: i64, width: usize, sign: bool) -> String {
+    edited(Decimal::from(value), width, 0, sign, false)
+}
+fn grouped_money(value: Decimal) -> String {
+    // Audit totals use ZZZ,ZZZ,ZZ9.99, unlike the single-comma detail fields.
+    // Valuation values and totals use the same two-comma picture.
+    let mut raw = fixed(value.abs(), 2);
+    let mut position = raw.find('.').unwrap_or(raw.len());
+    while position > 3 {
+        position -= 3;
+        raw.insert(position, ',');
+    }
+    format!("{raw:>14}")
+}
+fn header(sys: &Record, title: &str, subtitle: &str, movement: bool, page: usize) -> String {
+    let mut out = row(&[
+        (
+            0,
+            16,
+            if movement {
+                "ST020 (3.01.29)"
+            } else {
+                "ST030 (3.01.22)"
+            }
+            .into(),
+        ),
+        (55, 42, title.into()),
+        (124, 5, "Page ".into()),
+        (129, 3, format!("{page:>3}")),
+    ]);
+    let mut cells = vec![
+        (0, if movement { 61 } else { 40 }, text(sys, "usera").into()),
+        (116, 10, uk(number(sys, "run_date"))),
+        (127, 5, Utc::now().format("%H:%M").to_string()),
+    ];
+    if !subtitle.is_empty() {
+        cells.push((
+            if movement {
+                61
+            } else {
+                (133 - subtitle.len()) / 2 - 1
+            },
+            subtitle.len(),
+            subtitle.into(),
+        ));
+    }
+    out.push('\n');
+    out.push_str(&row(&cells));
+    out.push('\n');
+    out
+}
+fn movement_print(
+    sys: &Record,
+    record: &Record,
+    qty: Option<i64>,
+    kind: &str,
+    unit: Decimal,
+    change: Decimal,
+) -> String {
+    let title = match kind {
+        "add" => "Stock Addition Report",
+        "deduct" => "Stock Deduction Report",
+        _ => "Stock Orders Update",
+    };
+    let mut out = header(sys, title, "", true, 1);
+    line(&mut out, &row(&[(78, 9, "Change in".into())]), 1);
+    let mut heads = vec![
+        (
+            0,
+            11,
+            if kind == "order" { "" } else { "Proc. Date" }.into(),
+        ),
+        (
+            11,
+            57,
+            "Stock Number  Description                         Qty    ".into(),
+        ),
+    ];
+    heads.push((
+        68,
+        5,
+        if kind == "order" {
+            "B'Qty"
+        } else if kind == "add" {
+            "Price"
+        } else {
+            ""
+        }
+        .into(),
+    ));
+    heads.push((
+        73,
+        19,
+        if kind == "order" {
+            ""
+        } else {
+            "    Stock Value    "
+        }
+        .into(),
+    ));
+    if kind != "deduct" {
+        heads.push((
+            92,
+            39,
+            if kind == "order" {
+                "Order Date    Date Due"
+            } else {
+                "Order Date    Date Due     Order Status"
+            }
+            .into(),
+        ));
+    }
+    line(&mut out, &row(&heads), 1);
+    line(&mut out, "", 1);
+    let mut cells = vec![
+        (
+            0,
+            11,
+            if kind == "order" {
+                String::new()
+            } else {
+                uk(number(sys, "run_date"))
+            },
+        ),
+        (11, 14, text(record, "stock_key").into()),
+        (25, 32, text(record, "stock_desc").into()),
+        (
+            57,
+            8,
+            count(qty.unwrap_or(number(record, "stock_on_order")), 8, true),
+        ),
+    ];
+    if kind == "add" {
+        cells.push((65, 11, edited(unit, 11, 2, true, false)));
+    }
+    if kind == "order" {
+        cells.push((67, 6, count(number(record, "stock_back_ordered"), 6, false)));
+    }
+    if kind != "order" {
+        cells.push((76, 13, edited(change, 13, 2, true, true)));
+    }
+    if kind != "deduct" {
+        cells.push((92, 13, uk(number(record, "stock_order_date"))));
+        cells.push((105, 13, uk(number(record, "stock_order_due"))));
+        let due = number(record, "stock_order_due");
+        let days = number(sys, "run_date") - due;
+        if kind == "add" && due != 0 && days != 0 {
+            cells.push((118, 3, count(days.abs() % 1000, 3, false)));
+            cells.push((
+                121,
+                10,
+                if days > 0 {
+                    " Days Late"
+                } else {
+                    " Days Early"
+                }
+                .into(),
+            ));
+        }
+    }
+    line(&mut out, &row(&cells), 1);
+    out.push('\n');
+    out
+}
+fn audit_print(sys: &Record, entries: &[Record], adds: Decimal, deds: Decimal) -> String {
+    let mut out = header(
+        sys,
+        "Deductions Stock Audit Report",
+        &format!("Batch {:>3}", number(sys, "stk_audit_no")),
+        true,
+        1,
+    );
+    line(
+        &mut out,
+        "Proc. Date Stock Number  Description                         Qty    Price    Stock Value    Source/Inv.no.",
+        1,
+    );
+    line(&mut out, "", 1);
+    for entry in entries
+        .iter()
+        .filter(|entry| [2, 3, 5].contains(&number(entry, "audit_type")))
+    {
+        let mut source = String::new();
+        if number(entry, "audit_type") == 3 {
+            source = format!("Invoicing/{:08}", number(entry, "audit_invoice_po"));
+        }
+        if number(entry, "audit_type") == 5 {
+            source = format!(
+                "Credit note/{:08} for {:08}",
+                number(entry, "audit_invoice_po"),
+                number(entry, "audit_cr_for_invoice")
+            );
+        }
+        line(
+            &mut out,
+            &row(&[
+                (0, 11, text(entry, "audit_process_date").into()),
+                (11, 14, text(entry, "audit_stock_key").into()),
+                (25, 32, text(entry, "audit_desc").into()),
+                (
+                    57,
+                    8,
+                    count(number(entry, "audit_transaction_qty"), 8, true),
+                ),
+                (
+                    76,
+                    13,
+                    edited(amount(entry, "audit_stock_value_change"), 13, 2, true, true),
+                ),
+                (92, 39, source),
+            ]),
+            1,
+        );
+    }
+    for (label, value, advance) in [
+        (" Total Additions   ", adds, 3),
+        (" Total Deductions  ", deds, 1),
+    ] {
+        line(
+            &mut out,
+            &row(&[(55, 19, label.into()), (74, 14, grouped_money(value))]),
+            advance,
+        );
+    }
+    line(&mut out, &row(&[(74, 15, "-------------- ".into())]), 1);
+    line(
+        &mut out,
+        &row(&[
+            (55, 19, " Total Changes     ".into()),
+            (74, 14, grouped_money(adds + deds)),
+        ]),
+        1,
+    );
+    line(&mut out, &row(&[(74, 15, "============== ".into())]), 1);
+    out.push('\n');
+    out
+}
+fn publish(data: &Path, print: &str) -> Result<()> {
+    std::fs::write(data.join("prt-1"), print)?;
+    Ok(())
+}
+/// Print valuation, activity or reorder reports with the legacy range and selection rules.
+pub fn report(data: &Path, kind: &str, body: &Value) -> Result<Value> {
+    fields(
+        body,
+        &[
+            "selection",
+            "fromStockNumber",
+            "toStockNumber",
+            "fromAbbrev",
+            "toAbbrev",
+        ],
+    )?;
+    if !["valuation", "reorder", "activity"].contains(&kind) {
+        return Err(Error::validation());
+    }
+    let selection = if kind == "valuation" {
+        "all".to_owned()
+    } else {
+        input(body, "selection", "all", 20)?
+    };
+    if kind == "reorder"
+        && !["all", "understocked", "out-of-stock", "on-order"].contains(&selection.as_str())
+        || kind == "activity" && !["all", "current-period", "to-date"].contains(&selection.as_str())
+    {
+        return Err(Error::validation());
+    }
+    let low = input(body, "fromStockNumber", "", 13)?.to_uppercase();
+    let high = input(body, "toStockNumber", "", 13)?.to_uppercase();
+    let ablow = input(body, "fromAbbrev", "", 7)?.to_uppercase();
+    let abhigh = input(body, "toAbbrev", "", 7)?.to_uppercase();
+    let ranged = ![&low, &high, &ablow, &abhigh]
+        .iter()
+        .all(|raw| raw.is_empty());
+    let stores = Stores::open(
+        data,
+        &[
+            ("system", true),
+            ("stockctl", false),
+            ("analysis", true),
+            ("value", true),
+        ],
+    )?;
+    invoices::defaults(&stores.connection)?;
+    let sys = system(&stores)?;
+    let result = (|| {
+        if (!low.is_empty() || !high.is_empty()) && (!ablow.is_empty() || !abhigh.is_empty()) {
+            return Err(Error::refusal(
+                "ST304",
+                "ST304 You cannot specify both Stock AND Abrev numbers / S-015 Press Return To Continue",
+            ));
+        }
+        if !low.is_empty() && !high.is_empty() && low > high {
+            return Err(Error::refusal(
+                "ST307",
+                "ST307 Stock From MUST be less than Stock To / S-015 Press Return To Continue",
+            ));
+        }
+        if !ablow.is_empty() && !abhigh.is_empty() && ablow > abhigh {
+            return Err(Error::refusal(
+                "ST308",
+                "ST308 Abrev From MUST be less than Abrev To / S-015 Press Return To Continue",
+            ));
+        }
+        // Without a lower bound there is no START; READ NEXT uses the primary key.
+        let by_key = ablow.is_empty() && (!low.is_empty() || ranged);
+        let records = all(
+            &stores,
+            if by_key {
+                "stock_key"
+            } else {
+                "stock_abrev_key"
+            },
+        )?;
+        let mut selected = Vec::new();
+        let upper = if abhigh.is_empty() {
+            String::new()
+        } else {
+            format!("{abhigh:z<7}")
+        };
+        let lower = if !ablow.is_empty() && ablow.len() < 7 {
+            format!("{ablow:<6}0")
+        } else {
+            ablow.clone()
+        };
+        if !low.is_empty()
+            && !records
+                .iter()
+                .any(|record| text(record, "stock_key") >= low.as_str())
+        {
+            publish(data, "")?;
+            return Err(Error::refusal(
+                "ST306",
+                "ST306 Stock Number not found / S-015 Press Return To Continue",
+            ));
+        }
+        if !lower.is_empty()
+            && !records
+                .iter()
+                .any(|record| text(record, "stock_abrev_key") >= lower.as_str())
+        {
+            publish(data, "")?;
+            return Err(Error::refusal(
+                "ST305",
+                "ST305 Abbreviated Stock number not present / S-015 Press Return To Continue",
+            ));
+        }
+        for record in records {
+            if (!low.is_empty() && text(&record, "stock_key") < low.as_str())
+                || (!lower.is_empty() && text(&record, "stock_abrev_key") < lower.as_str())
+            {
+                continue;
+            }
+            let adds = (1..=12)
+                .map(|month| number(&record, &format!("stock_td_adds__{month:02}")))
+                .sum::<i64>();
+            let deds = (1..=12)
+                .map(|month| number(&record, &format!("stock_td_deds__{month:02}")))
+                .sum::<i64>();
+            if kind == "activity"
+                && selection == "current-period"
+                && number(&record, "stock_adds") == 0
+                && number(&record, "stock_deducts") == 0
+            {
+                continue;
+            }
+            if kind == "activity" && selection == "to-date" && adds == 0 && deds == 0 {
+                continue;
+            }
+            if kind == "reorder" && (selection != "all" || ranged) {
+                if text(&record, "stock_services_flag") == "Y" {
+                    continue;
+                }
+                if selection == "understocked"
+                    && number(&record, "stock_reorder_pnt") < number(&record, "stock_held")
+                {
+                    continue;
+                }
+                if selection == "out-of-stock" && number(&record, "stock_held") != 0 {
+                    continue;
+                }
+                if selection == "on-order"
+                    && [
+                        "stock_on_order",
+                        "stock_back_ordered",
+                        "stock_order_date",
+                        "stock_order_due",
+                    ]
+                    .iter()
+                    .all(|field| number(&record, field) == 0)
+                {
+                    continue;
+                }
+            }
+            if (!high.is_empty() && text(&record, "stock_key") > high.as_str())
+                || (!upper.is_empty() && text(&record, "stock_abrev_key") > upper.as_str())
+            {
+                break;
+            }
+            selected.push(record);
+        }
+        if selected.is_empty() && ranged {
+            publish(data, "")?;
+            return Err(Error::refusal(
+                if !low.is_empty() || !high.is_empty() {
+                    "ST302"
+                } else {
+                    "ST303"
+                },
+                if !low.is_empty() || !high.is_empty() {
+                    "ST302 There were no Stock numbers within the specified range"
+                } else {
+                    "ST303 There were no Abrev Stock numbers within the specified range"
+                },
+            ));
+        }
+        let subtitle = report_subtitle(kind, &selection, &low, &high, &ablow, &upper, ranged);
+        let title = match kind {
+            "valuation" => "Stock Valuation Report",
+            "activity" => "Stock Activity Report",
+            _ => "Stock Re-Order Report",
+        };
+        let mut print = header(&sys, title, &subtitle, false, 1);
+        let mut results = Vec::new();
+        let mut total = Decimal::ZERO;
+        let heads = match kind {
+            "valuation" => (
+                "<------- Stock ------>                                      Average       Replace     Stock             Value in    Retail",
+                "Abrev    Number         Description                           Cost          Cost        Qty             Stockroom    Price ",
+            ),
+            "activity" => (
+                "<------ Stock ------>                                  Current  Retail   Average      Stock   <- Current Month -><- Year to Date -->",
+                "Abrev     Number      Description                       Stock   Price      Cost       Value      Add   Ded    Net   Add   Ded    Net",
+            ),
+            _ => (
+                "<------ Stock ------>                                     Supp    Stock < ReOrder >  Unit     On   <------- Date ------>    Bk   WIP",
+                "Abrev     Number     Flg Description                      Number   Qty    Pnt   Qty  Cost    Order  Ordered      Due       Ord   Qty",
+            ),
+        };
+        line(&mut print, heads.0, 1);
+        line(&mut print, heads.1, 1);
+        line(&mut print, "", 1);
+        for record in &selected {
+            let (value, raw) = report_row(record, kind, selection == "all" && !ranged);
+            results.push(value);
+            line(&mut print, &raw, 1);
+            total += amount(record, "stock_value");
+        }
+        if kind == "valuation" {
+            line(&mut print, &row(&[(99, 14, "--------------".into())]), 2);
+            line(
+                &mut print,
+                &row(&[
+                    (86, 13, "Total Value: ".into()),
+                    (99, 14, grouped_money(total)),
+                ]),
+                1,
+            );
+            line(&mut print, &row(&[(99, 14, "==============".into())]), 1);
+        }
+        if !selected.is_empty() || kind == "valuation" {
+            print.push('\n');
+            publish(data, &print)?;
+        } else {
+            publish(data, "")?;
+        }
+        Ok(if kind == "valuation" {
+            json!({"items":results,"totalValue":fixed(total,2)})
+        } else {
+            json!({"items":results})
         })
-    })
+    })();
+    complete(stores, &sys, result)
+}
+fn report_subtitle(
+    kind: &str,
+    selection: &str,
+    low: &str,
+    high: &str,
+    ablow: &str,
+    abhigh: &str,
+    ranged: bool,
+) -> String {
+    let prefix = match (kind, selection) {
+        ("valuation", _) => "",
+        ("activity", "current-period") => "Active in Current Month ",
+        ("activity", "to-date") => "Active in Year To Date To Date ",
+        (_, "understocked") => "Understocked ",
+        (_, "out-of-stock") => "Not in Stock ",
+        (_, "on-order") => "On Order ",
+        _ => "All ",
+    };
+    if !ranged {
+        return format!("{}Items", if kind == "valuation" { "All " } else { prefix });
+    }
+    let range = if !low.is_empty() || !high.is_empty() {
+        format!(
+            "{} through {}",
+            if low.is_empty() {
+                "Start".into()
+            } else {
+                format!("{low:13}")
+            },
+            if high.is_empty() {
+                "End".into()
+            } else {
+                format!("{high:13}")
+            }
+        )
+    } else {
+        format!(
+            "{} through {}",
+            if ablow.is_empty() { "Start" } else { ablow },
+            if abhigh.is_empty() { "End" } else { abhigh }
+        )
+    };
+    format!("{prefix}Items ranging from {range}")
+}
+fn report_row(record: &Record, kind: &str, all_activity: bool) -> (Value, String) {
+    let item = item_json(record);
+    let held = number(record, "stock_held");
+    let cost = amount(record, "stock_cost");
+    let retail = amount(record, "stock_retail");
+    let value = amount(record, "stock_value");
+    let mut cells = vec![
+        (
+            0,
+            if kind == "valuation" { 9 } else { 8 },
+            text(record, "stock_abrev_key").into(),
+        ),
+        (
+            if kind == "valuation" { 9 } else { 8 },
+            if kind == "valuation" { 15 } else { 14 },
+            text(record, "stock_key").into(),
+        ),
+    ];
+    let result = if kind == "valuation" {
+        let mut average = edited(cost, 14, 4, false, true);
+        if average.ends_with("00") {
+            average.replace_range(12..14, "  ");
+        }
+        cells.extend([
+            (24, 33, text(record, "stock_desc").into()),
+            (57, 14, average),
+            (
+                71,
+                12,
+                edited(amount(record, "stock_last_actual_cost"), 12, 2, false, true),
+            ),
+            (83, 8, count(held, 8, false)),
+            (99, 14, grouped_money(value)),
+            (113, 12, edited(retail, 12, 2, false, true)),
+        ]);
+        json!({"abbrev":item["abbrev"],"stockNumber":item["stockNumber"],"description":item["description"],"averageCost":item["averageCost"],"lastCost":item["lastCost"],"quantityHeld":held,"stockValue":item["stockValue"],"retailPrice":item["retailPrice"]})
+    } else if kind == "activity" {
+        let adds = number(record, "stock_adds") % 1000000;
+        let deds = number(record, "stock_deducts") % 1000000;
+        let td_add = if all_activity {
+            0
+        } else {
+            (1..=12)
+                .map(|month| number(record, &format!("stock_td_adds__{month:02}")))
+                .sum::<i64>()
+        };
+        let td_ded = if all_activity {
+            0
+        } else {
+            (1..=12)
+                .map(|month| number(record, &format!("stock_td_deds__{month:02}")))
+                .sum::<i64>()
+        };
+        cells.extend([
+            (22, 33, text(record, "stock_desc").into()),
+            (55, 7, edited(Decimal::from(held), 7, 0, false, true)),
+            (62, 10, edited(retail, 10, 2, false, true)),
+            (72, 10, edited(cost, 10, 2, false, true)),
+            (82, 12, edited(value, 12, 2, false, true)),
+            (94, 6, count(adds, 6, false)),
+            (100, 6, count(deds, 6, false)),
+            (106, 7, count(adds - deds, 7, true)),
+            (113, 6, count(td_add % 1000000, 6, false)),
+            (119, 6, count(td_ded % 1000000, 6, false)),
+            (125, 7, count(td_add - td_ded, 7, true)),
+        ]);
+        json!({"abbrev":item["abbrev"],"stockNumber":item["stockNumber"],"description":text(record,"stock_desc").chars().take(28).collect::<String>().trim_end(),"quantityHeld":held,"retailPrice":fixed(retail,2),"averageCost":fixed(cost,2),"stockValue":fixed(value,2),"periodAdditions":adds,"periodDeductions":deds,"periodNet":adds-deds,"toDateAdditions":td_add,"toDateDeductions":td_ded,"toDateNet":td_add-td_ded})
+    } else {
+        let under = held < number(record, "stock_reorder_pnt")
+            && text(record, "stock_services_flag") != "Y";
+        let flag = if text(record, "stock_services_flag") == "Y" {
+            " "
+        } else if under {
+            "U"
+        } else if held == 0 {
+            "0"
+        } else {
+            " "
+        };
+        cells.extend([
+            (22, 1, flag.into()),
+            (25, 33, text(record, "stock_desc").into()),
+            (58, 7, text(record, "stock_supplier_p1").into()),
+            (65, 6, count(held, 6, false)),
+            (71, 6, count(number(record, "stock_reorder_pnt"), 6, false)),
+            (77, 6, count(number(record, "stock_std_reorder"), 6, false)),
+            (83, 9, edited(cost, 9, 2, false, false)),
+            (92, 6, count(number(record, "stock_on_order"), 6, false)),
+            (99, 11, uk(number(record, "stock_order_date"))),
+            (110, 10, uk(number(record, "stock_order_due"))),
+            (
+                120,
+                6,
+                count(number(record, "stock_back_ordered"), 6, false),
+            ),
+        ]);
+        json!({"abbrev":item["abbrev"],"stockNumber":item["stockNumber"],"status":if flag=="U"{json!("understocked")}else if flag=="0"{json!("out-of-stock")}else{Value::Null},"description":item["description"],"supplier":item["supplier1"],"quantityHeld":held,"reorderPoint":item["reorderPoint"],"reorderQuantity":item["reorderQuantity"],"averageCost":fixed(cost,2),"onOrder":item["onOrder"],"dateOrdered":item["dateOrdered"],"dateDue":item["dateDue"],"backOrdered":item["backOrdered"]})
+    };
+    (result, row(&cells))
 }

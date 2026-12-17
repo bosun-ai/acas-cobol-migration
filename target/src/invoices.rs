@@ -1,952 +1,1767 @@
-//! Invoice entry and the print/proof/post cycle (sl910–sl060).
-use crate::{
-    defaults, invoice_print,
-    runtime::{self, AppState, Error, Record, Result, integer, text},
-    stock::{date_number, display_day, iso_day, number, trunc},
-};
-use axum::{
-    Json,
-    extract::{Path, State, rejection::JsonRejection},
-    http::HeaderMap,
-};
-use rusqlite::{Connection, types::Value as SqlValue};
-use rust_decimal::{Decimal, RoundingStrategy};
+//! Invoice entry, amendment, printing, proof and atomic ledger posting.
+use crate::store::{self, Error, Record, Stores, number, text};
+use chrono::{Duration, NaiveDate, Utc};
+use rust_decimal::{Decimal, RoundingStrategy, prelude::ToPrimitive};
 use serde_json::{Value, json};
-use std::sync::Arc;
-
-/// Format a monetary screen or elementary store item to two places.
-pub fn money(value: Decimal) -> String {
-    format!("{value:.2}")
+use std::{path::Path, str::FromStr};
+type Result<T> = std::result::Result<T, Error>;
+fn dec(value: &str) -> Decimal {
+    Decimal::from_str(value).unwrap_or_default()
+}
+fn amount(record: &Record, field: &str) -> Decimal {
+    dec(text(record, field))
+}
+fn money(value: Decimal) -> String {
+    format!(
+        "{:.2}",
+        value.round_dp_with_strategy(2, RoundingStrategy::ToZero)
+    )
 }
 fn rounded(value: Decimal) -> Decimal {
     value.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
 }
-fn wrap(value: Decimal) -> Decimal {
-    trunc(value, 2) % Decimal::from(10_000_000)
+fn put(record: &mut Record, field: &str, value: impl Into<Value>) {
+    record.insert(field.into(), value.into());
 }
-fn put(row: &mut Record, field: &str, value: Decimal) {
-    row.insert(field.into(), json!(money(wrap(value))));
+fn add(record: &mut Record, field: &str, value: Decimal) {
+    let total = amount(record, field) + value;
+    put(record, field, money(total));
 }
-/// Combine the stored customer number and check digit.
-pub fn customer_key(header: &Record) -> String {
-    format!("{}{}", text(header, "ih_nos"), integer(header, "ih_check"))
-}
-/// The entry screen's invoice type labels.
-pub fn kind(kind: i64) -> &'static str {
-    match kind {
-        1 => "receipt",
-        3 => "credit note",
-        4 => "pro-forma",
-        _ => "account",
+fn integer(body: &Value, key: &str, default: i64, digits: u32) -> Result<i64> {
+    let Some(value) = body.get(key) else {
+        return Ok(default);
+    };
+    if value.is_null() {
+        return Ok(0);
     }
-}
-fn report_kind(kind: i64) -> &'static str {
-    match kind {
-        1 => "Receipt",
-        3 => "Cr. Note",
-        _ => "Invoice",
+    let result = value.as_i64().ok_or_else(Error::validation)?;
+    if result < 0 || result >= 10_i64.pow(digits) {
+        return Err(Error::validation());
     }
+    Ok(result)
 }
-fn decimal_field(value: &Value, digits: usize, places: usize) -> Result<Decimal> {
-    let raw = value
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| value.to_string());
-    let parts: Vec<_> = raw.split('.').collect();
+fn input_money(body: &Value, key: &str, default: Decimal, digits: usize) -> Result<Decimal> {
+    let Some(value) = body.get(key) else {
+        return Ok(default);
+    };
+    if value.is_null() {
+        return Ok(Decimal::ZERO);
+    }
+    let raw = value.as_str().ok_or_else(Error::validation)?.to_owned();
+    let parts = raw.split('.').collect::<Vec<_>>();
     if parts.len() > 2
-        || parts[0].is_empty()
         || parts[0].len() > digits
-        || !parts[0].bytes().all(|c| c.is_ascii_digit())
-        || (parts.len() == 2
-            && (parts[1].is_empty()
-                || parts[1].len() > places
-                || !parts[1].bytes().all(|c| c.is_ascii_digit())))
+        || !parts[0].bytes().all(|v| v.is_ascii_digit())
+        || parts
+            .get(1)
+            .is_some_and(|p| p.len() > 2 || !p.bytes().all(|v| v.is_ascii_digit()))
     {
-        return Err(Error::validation("Invalid numeric invoice field"));
+        return Err(Error::validation());
     }
-    raw.parse()
-        .map_err(|_| Error::validation("Invalid numeric invoice field"))
+    Decimal::from_str(&raw).map_err(|_| Error::validation())
 }
-fn validate(input: &Record, amend: bool) -> Result<()> {
-    for (field, value) in input {
-        match field.as_str() {
-            "customer" | "reference" | "order" | "date" => {
-                let width = if field == "customer" { 7 } else { 10 };
-                if !value.as_str().is_some_and(|s| runtime::ascii(s, width)) {
-                    return Err(Error::validation("Invalid invoice text"));
-                }
-                if field == "date" {
-                    let raw = text(input, "date");
-                    if raw.len() != 10
-                        || raw.as_bytes()[4] != b'-'
-                        || raw.as_bytes()[7] != b'-'
-                        || !raw
-                            .bytes()
-                            .enumerate()
-                            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
-                    {
-                        return Err(Error::validation("Invalid date format"));
-                    }
-                }
-            }
-            "type" => {
-                decimal_field(value, 1, 0)?;
-            }
-            "days" | "lateChargeDays" => {
-                decimal_field(value, 2, 0)?;
-            }
-            "carriage" | "lateCharge" => {
-                decimal_field(value, 7, 2)?;
-            }
-            "carriageVat" => {
-                decimal_field(value, 6, 2)?;
-            }
-            "abortOnWarning" => {
-                if !value.is_boolean() {
-                    return Err(Error::validation("abortOnWarning must be boolean"));
-                }
-            }
-            "lines" => {
-                let lines = value
-                    .as_array()
-                    .ok_or_else(|| Error::validation("lines must be an array"))?;
-                if lines.len() > 40 {
-                    return Err(Error::validation("At most 40 invoice lines"));
-                }
-                for line in lines {
-                    let row = line
-                        .as_object()
-                        .ok_or_else(|| Error::validation("Invalid invoice line"))?;
-                    for (name, value) in row {
-                        match name.as_str() {
-                            "item" => {
-                                if !value.as_str().is_some_and(|s| runtime::ascii(s, 13)) {
-                                    return Err(Error::validation("Invalid item"));
-                                }
-                            }
-                            "quantity" => {
-                                decimal_field(value, 5, 0)?;
-                            }
-                            "discount" => {
-                                decimal_field(value, 2, 2)?;
-                            }
-                            "vat" => {
-                                decimal_field(value, 1, 0)?;
-                            }
-                            _ => return Err(Error::validation("Unknown invoice line field")),
-                        }
-                    }
-                    if !amend && !row.contains_key("item") {
-                        return Err(Error::validation("item is required"));
-                    }
-                }
-            }
-            _ => return Err(Error::validation(&format!("Unknown field {field}"))),
-        }
+fn string(body: &Value, key: &str, default: &str, width: usize) -> Result<String> {
+    let Some(value) = body.get(key) else {
+        return Ok(default.into());
+    };
+    if value.is_null() {
+        return Ok(String::new());
     }
-    if !amend && !input.contains_key("customer") {
-        return Err(Error::validation("customer is required"));
+    let value = value.as_str().ok_or_else(Error::validation)?;
+    if value.len() > width || !value.bytes().all(|v| (32..=126).contains(&v)) {
+        return Err(Error::validation());
+    }
+    Ok(value.trim_end().into())
+}
+fn fields(body: &Value, allowed: &[&str]) -> Result<()> {
+    let object = body.as_object().ok_or_else(Error::validation)?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(Error::validation());
     }
     Ok(())
 }
-fn get_int(row: &Record, field: &str, default: i64) -> i64 {
-    row.get(field)
-        .map(|v| {
-            v.as_i64()
-                .unwrap_or_else(|| v.as_str().unwrap_or("0").parse().unwrap_or(0))
-        })
-        .unwrap_or(default)
+fn date(day: i64) -> NaiveDate {
+    NaiveDate::from_ymd_opt(1601, 1, 1).unwrap() + Duration::days(day - 1)
 }
-fn get_num(row: &Record, field: &str, default: Decimal) -> Decimal {
-    if row.contains_key(field) {
-        number(row, field)
+fn day(body: &Value, default: i64) -> Result<i64> {
+    if !body.as_object().is_some_and(|o| o.contains_key("date")) {
+        return Ok(default);
+    }
+    let raw = string(body, "date", "", 10)?;
+    if !raw.is_empty()
+        && (raw.len() != 10
+            || !raw.bytes().enumerate().all(|(index, byte)| {
+                if index == 4 || index == 7 {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_digit()
+                }
+            }))
+    {
+        return Err(Error::validation());
+    }
+    let shown = if raw.len() == 10 {
+        format!("{}/{}/{}", &raw[8..10], &raw[5..7], &raw[..4])
     } else {
-        default
+        raw.clone()
+    };
+    let parsed = NaiveDate::parse_from_str(&raw, "%Y-%m-%d")
+        .map_err(|_| Error::refusal("INVALID_DATE", &shown))?;
+    Ok((parsed - NaiveDate::from_ymd_opt(1601, 1, 1).unwrap()).num_days() + 1)
+}
+fn one(
+    connection: &rusqlite::Connection,
+    sql: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Record> {
+    store::rows(connection, sql, args)?
+        .pop()
+        .ok_or_else(|| Error::refusal("STORE_ERROR", "Record missing"))
+}
+fn stock_lookup_sql(item: &str) -> &'static str {
+    // Short product fields select only the abbreviation index, with no stock-key fallback.
+    if item.len() <= 7 {
+        "SELECT * FROM stockctl WHERE stock_abrev_key=?"
+    } else {
+        "SELECT * FROM stockctl WHERE stock_key=?"
     }
 }
-fn ready(system: &Record) -> Result<()> {
-    if integer(system, "full_invoicing") == 0 {
-        return Err(Error::refusal("NOT_AVAILABLE", ""));
-    }
-    Ok(())
+fn system(connection: &rusqlite::Connection) -> Result<Record> {
+    one(connection, "SELECT * FROM system WHERE slot=1", &[])
 }
-fn entry_stores(state: &AppState, connection: &Connection, system: &Record) -> Result<()> {
-    let first = integer(system, "file_status__15") == 0;
-    runtime::attach(connection, &state.data, "analysis", first)?;
-    if first {
-        runtime::attach(connection, &state.data, "value", true)?;
-    }
-    for (name, write) in [
-        ("invoice", true),
-        ("salesled", false),
-        ("delivery", false),
-        ("openitm3", false),
-    ] {
-        runtime::attach(connection, &state.data, name, write)?;
-    }
-    if text(system, "sl_stock_link") == "Y" {
-        runtime::attach(connection, &state.data, "stockctl", true).map_err(|_| {
-            Error::refusal(
-                "SL006",
-                "Read Stock Error : 47  Input Denied / SL006 Note Details & Hit Return to continue",
-            )
-        })?;
-        if integer(system, "stk_audit_used") == 1 {
-            runtime::attach(connection,&state.data,"staudit",true).map_err(|error| {
-            if state.data.join("staudit.db").exists(){Error::refusal("SL190","SL190 Error on Writing to Audit File 48 Output Denied / SL006 Note Details & Hit Return to continue")}else{error}
-        })?;
-        }
-    }
-    Ok(())
-}
-fn start_entry(connection: &Connection, system: &Record) -> Result<()> {
-    if integer(system, "file_status__15") == 0 {
-        defaults::initialize(connection)?;
-    }
-    connection.execute("UPDATE system SET file_status__16=1,file_status__19=1,file_status__10=CASE WHEN stk_audit_used=1 THEN 1 ELSE file_status__10 END WHERE slot=1",[])?;
-    Ok(())
-}
-fn entry_request(
-    state: &AppState,
-    connection: &Connection,
-    system: &Record,
-    input: &Record,
-    invoice: Option<i64>,
-) -> Result<Value> {
-    ready(system)?;
-    entry_stores(state, connection, system)?;
-    let answer = runtime::atomic(connection, || {
-        start_entry(connection, system)?;
-        enter(connection, system, input, invoice)
-    });
-    if let Err(error) = &answer {
-        if error.code == "TYPE_ZERO_RESTARTS" || error.code == "ABORTED_ON_WARNING" {
-            runtime::atomic(connection, || start_entry(connection, system))?;
-        } else if integer(system, "file_status__15") == 0 {
-            // Refusing a screen leaves its first-use analysis rows, but does not save menu flags.
-            runtime::atomic(connection, || {
-                defaults::initialize(connection)?;
-                runtime::save(connection, "system", system, false, "slot")
-            })?;
-        }
-    }
-    answer
-}
-fn header(connection: &Connection, invoice: i64) -> Result<Record> {
-    runtime::one(
-        connection,
-        "SELECT * FROM invoice.invoice_header WHERE ih_invoice=? AND ih_letter=''",
-        &[SqlValue::Integer(invoice)],
-    )?
-    .ok_or_else(|| Error::refusal("SL194", "SL194 Invoice Not Found!!!!"))
-}
-/// Read an invoice's physically stored lines in record-key order.
-pub fn lines(connection: &Connection, invoice: i64) -> Result<Vec<Record>> {
-    runtime::rows(
-        connection,
-        "SELECT * FROM invoice.invoice_line WHERE il_invoice=? AND il_letter='' ORDER BY il_line",
-        &[SqlValue::Integer(invoice)],
-    )
-}
-fn customer(connection: &Connection, key: &str, amend: bool) -> Result<Record> {
-    runtime::one(
-        connection,
-        "SELECT * FROM salesled.salesled WHERE sales_key=?",
-        &[SqlValue::Text(key.into())],
-    )?
-    .ok_or_else(|| {
-        Error::refusal(
-            if amend {
-                "CUSTOMER_NOT_FOUND"
+pub(crate) fn blank(connection: &rusqlite::Connection, table: &str) -> Result<Record> {
+    let mut result = Record::new();
+    for column in store::rows(connection, &format!("PRAGMA table_info({table})"), &[])? {
+        let key = text(&column, "name");
+        put(
+            &mut result,
+            key,
+            if text(&column, "type") == "INTEGER" {
+                json!(0)
             } else {
-                "NO_SUCH_CUSTOMER"
+                json!("")
             },
-            if amend { "" } else { "No such Customer" },
-        )
-    })
+        );
+    }
+    Ok(result)
 }
-fn find_stock(connection: &Connection, key: &str) -> Result<Record> {
-    runtime::one(
-        connection,
-        if key.len() <= 7 {
-            "SELECT * FROM stockctl.stockctl WHERE stock_abrev_key=?"
-        } else {
-            "SELECT * FROM stockctl.stockctl WHERE stock_key=?"
-        },
-        &[SqlValue::Text(key.into())],
-    )?
-    .ok_or_else(|| Error::refusal("ITEM_NOT_ON_FILE", "Not on File"))
-}
-/// Validate and store an invoice, its stock changes, and audit records.
-pub async fn create(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    validate(&input, false)?;
-    state
-        .sales(&headers, |connection, system| {
-            entry_request(&state, connection, system, &input, None)
-        })
-        .map(Json)
-}
-/// Amend an existing invoice through the same entry calculations.
-pub async fn amend(
-    State(state): State<Arc<AppState>>,
-    Path(invoice): Path<i64>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    validate(&input, true)?;
-    if !(0..100_000_000).contains(&invoice) {
-        return Err(Error::validation("Invalid invoice number"));
-    }
-    state
-        .sales(&headers, |connection, system| {
-            entry_request(&state, connection, system, &input, Some(invoice))
-        })
-        .map(Json)
-}
-/// Read the invoice amendment screen's header without changing stored records.
-pub async fn get(
-    State(state): State<Arc<AppState>>,
-    Path(invoice): Path<i64>,
-    headers: HeaderMap,
-) -> Result<Json<Value>> {
-    if !(0..100_000_000).contains(&invoice) {
-        return Err(Error::validation("Invalid invoice number"));
-    }
-    state.sales(&headers,|connection,system| {
-        ready(system)?; runtime::attach(connection,&state.data,"invoice",true).map_err(|_|Error::refusal("CUSTOMER_NOT_FOUND",""))?;
-        let row=header(connection,invoice)?;
-        Ok(json!({"invoice":invoice,"date":iso_day(integer(&row,"ih_date")),"customer":customer_key(&row),"reference":text(&row,"ih_ref"),"order":text(&row,"ih_order"),"type":kind(integer(&row,"ih_type"))}))
-    }).map(Json)
-}
-fn enter(
-    connection: &Connection,
-    system: &Record,
-    input: &Record,
-    old: Option<i64>,
-) -> Result<Value> {
-    let previous = old.map(|n| header(connection, n)).transpose()?;
-    let invoice = old.unwrap_or(integer(system, "next_invoice"));
-    let key = if input.contains_key("customer") {
-        text(input, "customer").to_ascii_uppercase()
-    } else {
-        previous.as_ref().map(customer_key).unwrap_or_default()
-    };
-    let date = if input.contains_key("date") {
-        date_number(text(input, "date")).ok_or_else(|| {
-            let raw = text(input, "date");
-            Error::refusal(
-                "INVALID_DATE",
-                &format!("{}/{}/{}", &raw[8..10], &raw[5..7], &raw[..4]),
-            )
-        })?
-    } else {
-        previous
-            .as_ref()
-            .map(|h| integer(h, "ih_date"))
-            .unwrap_or(integer(system, "run_date"))
-    };
-    let cust = customer(connection, &key, old.is_some())?;
-    let typ = get_int(
-        input,
-        "type",
-        previous
-            .as_ref()
-            .map(|h| integer(h, "ih_type"))
-            .unwrap_or(2),
-    );
-    if typ == 0 {
-        return Err(Error::refusal("TYPE_ZERO_RESTARTS", ""));
-    }
-    if typ == 3 {
-        return Err(Error::refusal("CREDIT_NOTES_NOT_DRIVEN", ""));
-    }
-    if typ > 4 {
-        return Err(Error::refusal("TYPE_REJECTED", "0"));
-    }
-    let mut warnings = Vec::new();
-    if typ == 2 || old.is_some() && typ == 1 {
-        let balance = number(&cust, "sales_current") - number(&cust, "sales_unapplied");
-        if balance > Decimal::ZERO
-            && integer(system, "run_date") - integer(&cust, "sales_last_inv")
-                > integer(&cust, "sales_credit")
-        {
-            warnings.push("Overdue Balance <<<");
-        }
-        if balance > Decimal::from(integer(&cust, "sales_limit")) {
-            warnings.push("Balance Exceeds Credit Limit <<<");
-        }
-        if integer(&cust, "sales_credit") == 0 || integer(&cust, "sales_limit") == 0 {
-            warnings.push("No Longer an Account Customer <<<");
-        }
-    }
-    if input.get("abortOnWarning").and_then(Value::as_bool) == Some(true) && !warnings.is_empty() {
-        return Err(Error::refusal("ABORTED_ON_WARNING", &warnings.join(" / ")));
-    }
-    let line_inputs = input
-        .get("lines")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let prior_lines = if old.is_some() {
-        lines(connection, invoice)?
-    } else {
-        Vec::new()
-    };
-    if old.is_some() && !input.contains_key("lines") {
-        return Err(Error::refusal("NO_LINES", ""));
-    }
-    if line_inputs.is_empty() {
-        return Err(Error::refusal("NO_LINES", ""));
-    }
-    let mut net = Decimal::ZERO;
-    let mut vat = Decimal::ZERO;
-    let mut priced = Vec::new();
-    let mut stored = Vec::new();
-    let mut vat_code = 0;
-    let mut final_page_tail = (Decimal::ZERO, Decimal::ZERO);
-    for (index, value) in line_inputs.iter().enumerate() {
-        let line = value
-            .as_object()
-            .ok_or_else(|| Error::validation("Invalid line"))?;
-        if !line.contains_key("item")
-            && let Some(prior) = prior_lines.get(index)
-        {
-            // Keeping the product leaves sl920 in its existing-line quantity loop.
-            return Err(Error::refusal(
-                "AMEND_QUANTITY_LOOP",
-                &format!("{:05}", integer(prior, "il_qty")),
-            ));
-        }
-        let item = text(line, "item").to_ascii_uppercase();
-        let stock = find_stock(connection, &item)?;
-        let qty = get_int(line, "quantity", integer(&stock, "stock_held"));
-        if qty == 0 {
-            return Err(Error::refusal("ZERO_QUANTITY", ""));
-        }
-        if qty > integer(&stock, "stock_held") {
-            return Err(Error::refusal(
-                "QUANTITY_ABOVE_STOCK_HELD",
-                &format!("{:05}", integer(&stock, "stock_held") % 100000),
-            ));
-        }
-        if old.is_some()
-            && input.contains_key("lines")
-            && let Some(prior) = prior_lines.get(index)
-        {
-            // sl920's unconditional jump after recomp-net returns to quantity even
-            // when the entered quantity is unchanged.
-            return Err(Error::refusal(
-                "AMEND_QUANTITY_LOOP",
-                &format!("{:05}", integer(prior, "il_qty")),
-            ));
-        }
-        let unit = number(&stock, "stock_retail");
-        let gross = Decimal::from(qty) * unit;
-        if gross >= Decimal::from(10_000_000) {
-            return Err(Error::refusal("SizEr", "SizEr"));
-        }
-        let discount = get_num(line, "discount", number(&cust, "sales_discount"));
-        // COBOL's intermediate money fields truncate twice, rather than rounding discounts.
-        let deduction = trunc(wrap(gross * discount) / Decimal::from(100), 2);
-        let line_net = gross - deduction;
-        vat_code = get_int(line, "vat", vat_code);
-        if vat_code > 3 {
-            return Err(Error::refusal("VAT_CODE_REJECTED", &vat_code.to_string()));
-        }
-        let line_vat = if vat_code == 0 {
-            Decimal::ZERO
-        } else {
-            rounded(line_net * number(system, &format!("vat_rate_{vat_code}")) / Decimal::from(100))
-        };
-        net = wrap(net + line_net);
-        vat = wrap(vat + line_vat);
-        if (index + 1) % 7 == 0 {
-            priced.push(json!({"item":"","description":"","quantity":"","unitPrice":null,"discount":null,"vat":""}));
-        } else {
-            priced.push(json!({"item":item,"description":text(&stock,"stock_desc"),"quantity":qty,"unitPrice":money(unit),"discount":format!("{discount:05.2}"),"vat":vat_code}));
-        }
-        let row=json!({"il_invoice":invoice,"il_letter":"","il_line":0,"il_product":item,"il_pa":format!("{}{}",text(&stock,"stock_sa_first"),text(&stock,"stock_sa_second")),"il_qty":(qty as i16) as i64,"il_type":typ.to_string(),"il_description":text(&stock,"stock_desc"),"il_net":money(line_net),"il_unit":money(unit),"il_discount":money(discount),"il_vat":money(line_vat),"il_vat_code":vat_code,"il_update":""}).as_object().cloned().unwrap();
-        // Full seven-line screen pages lose their final two rows in the stored invoice.
-        let full = (index / 7 + 1) * 7 <= line_inputs.len();
-        if !full || index % 7 < 5 {
-            stored.push(row);
-        } else if index / 7 == (line_inputs.len() - 1) / 7 {
-            final_page_tail.0 += line_net;
-            final_page_tail.1 += line_vat;
-        }
-    }
-    // Each new screen overwrites the prior page's final two table slots. Running totals
-    // are recomputed only after an entered line, so an exactly full final page retains them.
-    net = wrap(
-        stored
-            .iter()
-            .map(|line| number(line, "il_net"))
-            .sum::<Decimal>()
-            + final_page_tail.0,
-    );
-    vat = wrap(
-        stored
-            .iter()
-            .map(|line| number(line, "il_vat"))
-            .sum::<Decimal>()
-            + final_page_tail.1,
-    );
-    let days = if typ == 2 {
-        get_int(input, "days", integer(&cust, "sales_credit"))
-    } else if typ == 4 {
-        integer(system, "pf_retention")
-    } else {
-        0
-    };
-    let carriage = get_num(input, "carriage", Decimal::ZERO);
-    let computed_carriage_vat =
-        rounded(carriage * number(system, "vat_rate_1") / Decimal::from(100));
-    let carriage_vat = get_num(input, "carriageVat", computed_carriage_vat);
-    let has_late =
-        typ == 2 && integer(system, "sl_charges") == 1 && integer(&cust, "sales_late") == 1;
-    let displayed_late = if has_late {
-        get_num(
-            input,
-            "lateCharge",
-            trunc(net / Decimal::from(10), 2).max(Decimal::from(4)),
-        )
-    } else {
-        Decimal::ZERO
-    };
-    let late = displayed_late % Decimal::from(1000);
-    let late_days = if has_late {
-        get_int(input, "lateChargeDays", days)
-    } else {
-        0
-    };
-    let extra = if text(system, "extra_type").is_empty() {
-        Decimal::ZERO
-    } else {
-        trunc(net * number(system, "extra_rate") / Decimal::from(100), 2)
-    };
-    let extra_vat = trunc(extra * number(system, "vat_rate_1") / Decimal::from(100), 2);
-    let mut h=json!({"ih_invoice":invoice,"ih_letter":"","ih_test":0,"ih_nos":&key[..6.min(key.len())],"ih_check":key.as_bytes().get(6).map(|n|(n-b'0')as i64).unwrap_or(0),"ih_date":date,"ih_order":text(input,"order"),"ih_type":typ,"ih_ref":text(input,"reference"),"ih_description":"","ih_p_c":"0.00","ih_net":money(net),"ih_extra":money(extra),"ih_carriage":money(carriage),"ih_vat":money(vat),"ih_discount":"0.00","ih_e_vat":money(extra_vat),"ih_c_vat":money(carriage_vat),"ih_status":"P","ih_status_p":"","ih_status_l":"","ih_status_c":"","ih_status_a":"","ih_status_i":"","ih_lines":stored.len(),"ih_deduct_days":late_days,"ih_deduct_amt":money(late),"ih_deduct_vat":"0.00","ih_days":days}).as_object().cloned().unwrap();
-    if let Some(prev) = &previous {
-        for (name, col) in [("reference", "ih_ref"), ("order", "ih_order")] {
-            if !input.contains_key(name) {
-                h.insert(col.into(), prev[col].clone());
-            }
-        }
-        connection.execute(
-            "DELETE FROM invoice.invoice_header WHERE ih_invoice=?",
-            [invoice],
-        )?;
-        connection.execute(
-            "DELETE FROM invoice.invoice_line WHERE il_invoice=?",
-            [invoice],
-        )?;
-    }
-    runtime::save(connection, "invoice.invoice_header", &h, true, "ih_invoice")?;
-    for (index, row) in stored.iter_mut().enumerate() {
-        row.insert("il_line".into(), json!(index + 1));
-        runtime::save(connection, "invoice.invoice_line", row, true, "il_invoice")?;
-    }
-    if old.is_none() {
-        for row in &stored {
-            deduct(connection, system, &h, row)?;
-        }
-        connection.execute("UPDATE system SET next_invoice=next_invoice+1,first_sl_inv=CASE WHEN first_sl_inv=0 THEN ?1 ELSE first_sl_inv END,s_flag_i=1 WHERE slot=1",[invoice])?;
-    }
-    let total_net = wrap(net + extra + carriage + late);
-    let total_vat = wrap(vat + extra_vat + carriage_vat);
-    Ok(
-        json!({"invoice":invoice,"customer":key,"type":kind(typ),"lines":priced,"warnings":warnings,"net":money(net),"vat":money(vat),"gross":money(wrap(net+vat)),"days":days,"carriage":money(carriage),"carriageVat":money(if has_late{carriage_vat}else{computed_carriage_vat}),"lateCharge":if has_late{json!(money(displayed_late))}else{Value::Null},"lateChargeDays":if has_late{json!(days)}else{Value::Null},"totalNet":if has_late{json!(money(total_net))}else{Value::Null},"totalVat":if has_late{json!(money(total_vat))}else{Value::Null},"total":if has_late{json!(money(wrap(total_net+total_vat)))}else{Value::Null}}),
-    )
-}
-fn deduct(connection: &Connection, system: &Record, h: &Record, row: &Record) -> Result<()> {
-    if text(system, "sl_stock_link") != "Y" {
+pub(crate) fn defaults(connection: &rusqlite::Connection) -> Result<()> {
+    if !store::rows(connection, "SELECT * FROM analysis LIMIT 1", &[])?.is_empty() {
         return Ok(());
     }
-    let mut stock = find_stock(connection, text(row, "il_product"))?;
-    let qty = integer(row, "il_qty");
-    let typ = integer(h, "ih_type");
-    let delta = if typ == 1 || typ == 2 { -qty } else { 0 };
-    let remaining = integer(&stock, "stock_held") + delta;
-    let held = remaining.max(0);
-    if remaining < 0 {
-        let presales = integer(&stock, "stock_pre_sales") - remaining;
-        stock.insert("stock_pre_sales".into(), json!(presales));
-    }
-    stock.insert("stock_held".into(), json!(held));
-    let value = Decimal::from(held) * number(&stock, "stock_cost");
-    put(&mut stock, "stock_value", value);
-    runtime::save(connection, "stockctl.stockctl", &stock, false, "stock_key")?;
-    if integer(system, "stk_audit_used") == 1 {
-        let ordinal: i64 = connection.query_row(
-            "SELECT COALESCE(MAX(ordinal),0)+1 FROM staudit.staudit",
-            [],
-            |r| r.get(0),
-        )?;
-        let audit=json!({"ordinal":ordinal,"audit_type":3,"audit_stock_key":text(row,"il_product"),"audit_desc":text(row,"il_description"),"audit_transaction_qty":qty,"audit_unit_cost":"0.0000","audit_stock_value_change":money(trunc(Decimal::from(delta)*number(&stock,"stock_cost"),2)),"audit_reverse_transaction":0,"audit_no":integer(system,"stk_audit_no"),"audit_invoice_po":integer(h,"ih_invoice"),"audit_cr_for_invoice":0,"audit_process_date":display_day(integer(h,"ih_date"))}).as_object().cloned().unwrap();
-        runtime::save(connection, "staudit.staudit", &audit, true, "ordinal")?;
-        connection.execute("UPDATE system SET stk_activity_rep_run=0 WHERE slot=1", [])?;
+    for (ledger, entries) in [
+        (
+            "P",
+            vec![
+                ("a", "", "Default Group", ""),
+                ("a", "1", "Default Purchases", ""),
+                ("v", "", "VAT Control", ""),
+                ("v", "i", "VAT Input Invoices/CN's", ""),
+                ("v", "j", "VAT Input Receipts", ""),
+                ("z", "", "Computer Control", ""),
+                ("z", "a", "Purchase Carriage Charge", "P&P"),
+                ("z", "b", "Purchase Late Charges", "LCG"),
+            ],
+        ),
+        (
+            "S",
+            vec![
+                ("a", "", "Default Group", ""),
+                ("a", "1", "Default Sales", ""),
+                ("v", "", "VAT Control", ""),
+                ("v", "o", "VAT Output Invoices/CN's", ""),
+                ("v", "p", "VAT Output Receipts", ""),
+                ("z", "", "Computer Control", ""),
+                ("z", "c", "Sales Carriage Charges", "P&P"),
+                ("z", "d", "Sales Late Charges", "LCG"),
+            ],
+        ),
+    ] {
+        for (first, second, desc, print) in entries {
+            let record = json!({"pa_system":ledger,"pa_first":first,"pa_second":second,"pa_gl":0,"pa_desc":desc,"pa_print":print});
+            store::insert(connection, "analysis", record.as_object().unwrap())?;
+            let record = json!({"va_system":ledger,"va_first":first,"va_second":second,"va_gl":0,"va_desc":desc,"va_print":print,"va_t_this":0,"va_t_last":0,"va_t_year":0,"va_v_this":"0.00","va_v_last":"0.00","va_v_year":"0.00"});
+            store::insert(connection, "value", record.as_object().unwrap())?;
+        }
     }
     Ok(())
 }
-/// Itemised invoice net, VAT and gross amounts, including all charges.
-pub fn amounts(h: &Record) -> (Decimal, Decimal, Decimal) {
-    let net = number(h, "ih_net")
-        + number(h, "ih_extra")
-        + number(h, "ih_carriage")
-        + number(h, "ih_discount")
-        + number(h, "ih_deduct_amt");
-    let vat = number(h, "ih_vat")
-        + number(h, "ih_e_vat")
-        + number(h, "ih_c_vat")
-        + number(h, "ih_deduct_vat");
-    (net, vat, net + vat)
+fn kind(header: &Record) -> &'static str {
+    match number(header, "ih_type") {
+        1 => "receipt",
+        2 => "account",
+        3 => "credit note",
+        _ => "pro-forma",
+    }
 }
-fn all_headers(connection: &Connection) -> Result<Vec<Record>> {
-    runtime::rows(
+fn customer(header: &Record) -> String {
+    format!("{}{}", text(header, "ih_nos"), number(header, "ih_check"))
+}
+fn header(connection: &rusqlite::Connection, invoice: i64) -> Result<Record> {
+    store::rows(
         connection,
-        "SELECT * FROM invoice.invoice_header ORDER BY ih_invoice,ih_letter",
-        &[],
+        "SELECT * FROM invoice_header WHERE ih_invoice=? ORDER BY ih_letter LIMIT 1",
+        &[&invoice],
+    )?
+    .pop()
+    .ok_or_else(|| Error::refusal("SL194", "SL194 Invoice Not Found!!!!"))
+}
+fn lines(connection: &rusqlite::Connection, invoice: i64) -> Result<Vec<Record>> {
+    store::rows(
+        connection,
+        "SELECT * FROM invoice_line WHERE il_invoice=? ORDER BY il_line",
+        &[&invoice],
     )
 }
-/// Print pending invoices and mark them printed in a single store transaction.
-pub async fn print(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    if !input.is_empty() {
-        return Err(Error::validation("Unknown print field"));
-    }
-    state.sales(&headers,|connection,system| {
-        ready(system)?;
-        for (name,write) in [("invoice",true),("salesled",false),("delivery",false)]{runtime::attach(connection,&state.data,name,write)?;}
-        let (answer,bytes)=runtime::atomic(connection,|| {
-            let mut invoices=Vec::new(); let mut printer=invoice_print::InvoicePrinter::new(system);
-            for h in all_headers(connection)? {
-                if text(&h,"ih_status")!="P" {continue;}
-                let rows=lines(connection,integer(&h,"ih_invoice"))?;
-                let cust=customer(connection,&customer_key(&h),false)?;
-                printer.invoice(connection,system,&h,&cust,&rows)?;
-                for (page_index,page_rows) in rows.chunks(25).enumerate() {
-                let printed_lines=page_rows.iter().filter_map(|r| {
-                    if number(r,"il_vat")==Decimal::ZERO || !number(r,"il_discount").is_zero(){return None;}
-                    Some(json!({"item":text(r,"il_product"),"description":text(r,"il_description").chars().take(30).collect::<String>(),"quantity":integer(r,"il_qty"),"unitPrice":money(number(r,"il_unit")),"discount":if number(r,"il_discount").is_zero(){Value::Null}else{json!(money(number(r,"il_discount")))},"net":money(number(r,"il_net")),"vat":money(number(r,"il_vat"))}))
-                }).collect::<Vec<_>>();
-                let mut page=json!({"invoice":integer(&h,"ih_invoice"),"lines":printed_lines,"order":text(&h,"ih_order"),"reference":text(&h,"ih_ref"),"account":customer_key(&h)});
-                if (page_index+1)*25>=rows.len(){page["totalDue"]=json!(money(amounts(&h).2));}
-                invoices.push(page);
-                }
-                connection.execute("UPDATE invoice.invoice_header SET ih_status='I',ih_status_l='L' WHERE ih_invoice=?",[integer(&h,"ih_invoice")])?;
-            }
-            connection.execute("UPDATE system SET first_sl_inv=0 WHERE slot=1",[])?;
-            Ok((json!({"invoices":invoices}),printer.finish()))
-        })?;
-        invoice_print::write(&state.data,"prt-2",&bytes)?; Ok(answer)
-    }).map(Json)
+fn net(header: &Record) -> Decimal {
+    ["ih_net", "ih_extra", "ih_carriage", "ih_deduct_amt"]
+        .iter()
+        .map(|key| amount(header, key))
+        .sum()
 }
-/// Report unposted invoices and their VAT reconciliation without posting them.
-pub async fn proof(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    if !input.is_empty() {
-        return Err(Error::validation("Unknown proof field"));
-    }
-    state.sales(&headers,|connection,system| {
-        if integer(system,"file_status__16")==0 {return Err(Error::refusal("SL120","SL120 No Transactions to proof! ...Press return for menu."));}
-        runtime::attach(connection,&state.data,"invoice",false)?;runtime::attach(connection,&state.data,"salesled",false)?;
-        let mut entries=Vec::new();let mut totals=[[Decimal::ZERO;7];3];let mut vats=[[Decimal::ZERO;5];3];
-        for h in all_headers(connection)? {
-            let typ=integer(&h,"ih_type");if typ==4 || text(&h,"ih_status").eq_ignore_ascii_case("z"){continue;}
-            let group=(typ-1) as usize;
-            let key=customer_key(&h);let cust=customer(connection,&key,false)?;
-            let (net,vat,gross)=amounts(&h);
-            let mut e=json!({"number":integer(&h,"ih_invoice"),"date":iso_day(integer(&h,"ih_date")),"customer":key,"name":text(&cust,"sales_name").chars().take(25).collect::<String>(),"type":report_kind(typ),"goods":money(number(&h,"ih_net")),"net":money(net),"vat":money(vat),"gross":money(gross),"analysis":[]});
-            let mut analysis=Vec::new();
-            for line in lines(connection,integer(&h,"ih_invoice"))? {let code=integer(&line,"il_vat_code"); if code>0 {vats[group][(code-1) as usize]+=number(&line,"il_vat");}analysis.push(json!({"code":text(&line,"il_pa"),"value":money(number(&line,"il_net")),"vat":code}));}
-            e["analysis"]=json!(analysis);
-            for (col,name) in [("ih_deduct_amt","lateCharge"),("ih_discount","discount"),("ih_carriage","carriage"),("ih_extra","extra")] {if !number(&h,col).is_zero(){e[name]=json!(money(number(&h,col)));}}
-            let values=[number(&h,"ih_net"),number(&h,"ih_discount")+number(&h,"ih_extra"),number(&h,"ih_deduct_amt"),number(&h,"ih_carriage"),net,vat,gross];for (i,n) in values.iter().enumerate(){totals[group][i]+=n;}
-            vats[group][0]+=number(&h,"ih_c_vat")+number(&h,"ih_e_vat");entries.push(e);
-        }
-        let mut total_json=serde_json::Map::new();for (group,name) in ["Receipts","Invoices","Credit Notes"].iter().enumerate(){let mut row=Record::new();for (i,col) in ["goods","discount","promptPay","carriage","net","vat","gross"].iter().enumerate(){row.insert((*col).into(),json!(money(totals[group][i])));}total_json.insert((*name).into(),json!(row));}
-        let mut vat_json=Vec::new();let count=if number(system,"vat_rate_4").is_zero()&&number(system,"vat_rate_5").is_zero(){3}else{5};
-        for (i, receipts) in vats[0].iter().enumerate().take(count) {vat_json.push(json!({"code":i+1,"rate":money(number(system,&format!("vat_rate_{}",i+1))),"receipts":money(*receipts),"invoices":money(vats[1][i]),"creditNotes":money(vats[2][i])}));}
-        let mut answer=json!({"entries":entries,"totals":total_json,"vat":vat_json});
-        invoice_print::write(&state.data,"prt-1",&invoice_print::proof(system,&answer))?;
-        for entry in answer["entries"].as_array_mut().into_iter().flatten() {
-            if let Some(analysis) = entry["analysis"].as_array_mut() { analysis.truncate(1); }
-            if let Some(fields) = entry.as_object_mut() { fields.remove("carriage"); fields.remove("extra"); }
-        }
-        Ok(answer)
-    }).map(Json)
+fn vat(header: &Record) -> Decimal {
+    ["ih_vat", "ih_e_vat", "ih_c_vat", "ih_deduct_vat"]
+        .iter()
+        .map(|key| amount(header, key))
+        .sum()
 }
-fn add_value(connection: &Connection, group: &str, amount: Decimal, count: i64) -> Result<()> {
-    if group.is_empty() {
-        return Err(Error::store("Missing sales analysis group"));
+/// Read the invoice header without changing its status.
+pub fn get(data: &Path, invoice: i64) -> Result<Value> {
+    let stores = Stores::open(
+        data,
+        &[
+            ("system", true),
+            ("invoice", false),
+            ("salesled", false),
+            ("delivery", false),
+            ("analysis", false),
+            ("stockctl", false),
+        ],
+    )?;
+    let record = header(&stores.connection, invoice)?;
+    // sl920 reads the customer before showing the rest of the invoice header.
+    if store::rows(
+        &stores.connection,
+        "SELECT sales_key FROM salesled WHERE sales_key=?",
+        &[&customer(&record).to_ascii_uppercase()],
+    )?
+    .is_empty()
+    {
+        return Err(Error::refusal("CUSTOMER_NOT_FOUND", ""));
     }
-    for code in [group, &group[..1]] {
-        let mut row = runtime::one(
-            connection,
-            "SELECT * FROM value.value WHERE va_system='S' AND va_first=? AND va_second=?",
+    stores
+        .connection
+        .execute("UPDATE system SET run_date=run_date", [])?;
+    let result = json!({"invoice":invoice,"date":date(number(&record,"ih_date")).to_string(),"customer":customer(&record),"reference":text(&record,"ih_ref"),"order":text(&record,"ih_order"),"type":kind(&record)});
+    stores.finish()?;
+    Ok(result)
+}
+/// Store an invoice or amend its header, retaining the legacy quantity-loop refusal.
+pub fn save(data: &Path, invoice: Option<i64>, body: &Value) -> Result<Value> {
+    if invoice.is_some() {
+        fields(
+            body,
             &[
-                SqlValue::Text(code[..1].into()),
-                SqlValue::Text(code[1..].into()),
+                "customer",
+                "date",
+                "reference",
+                "order",
+                "lines",
+                "days",
+                "carriage",
+                "carriageVat",
+                "lateCharge",
+                "lateChargeDays",
+                "extra",
+                "extraVat",
             ],
         )?;
-        if row.is_none() {
-            connection.execute("INSERT INTO analysis.analysis (pa_system,pa_first,pa_second,pa_gl,pa_desc,pa_print) VALUES ('S',?1,?2,0,'Emergency Name','') ON CONFLICT DO NOTHING",[&code[..1],&code[1..]])?;
-            connection.execute("INSERT INTO value.value (va_system,va_first,va_second,va_gl,va_desc,va_print,va_t_this,va_t_last,va_t_year,va_v_this,va_v_last,va_v_year) SELECT pa_system,pa_first,pa_second,pa_gl,pa_desc,pa_print,0,0,0,'0.00','0.00','0.00' FROM analysis.analysis WHERE pa_system='S' AND pa_first=?1 AND pa_second=?2",[&code[..1],&code[1..]])?;
-            row = runtime::one(
-                connection,
-                "SELECT * FROM value.value WHERE va_system='S' AND va_first=? AND va_second=?",
-                &[
-                    SqlValue::Text(code[..1].into()),
-                    SqlValue::Text(code[1..].into()),
-                ],
-            )?;
-        }
-        if let Some(mut row) = row {
-            for field in ["va_v_this", "va_v_year"] {
-                let n = number(&row, field) + amount;
-                put(&mut row, field, n);
-            }
-            for field in ["va_t_this", "va_t_year"] {
-                let n = integer(&row, field) + count;
-                row.insert(field.into(), json!(n));
-            }
-            connection.execute("UPDATE value.value SET va_v_this=?,va_v_year=?,va_t_this=?,va_t_year=? WHERE va_system='S' AND va_first=? AND va_second=?",rusqlite::params![text(&row,"va_v_this"),text(&row,"va_v_year"),integer(&row,"va_t_this"),integer(&row,"va_t_year"),text(&row,"va_first"),text(&row,"va_second")])?;
-        }
-        if code.len() == 1 {
-            break;
-        }
     }
-    Ok(())
-}
-/// Extract printed invoices and, when confirmed, post the sales ledger atomically.
-pub async fn post(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: std::result::Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Value>> {
-    let input = runtime::body(body)?;
-    for (field, value) in &input {
-        if field != "confirm" || !value.as_str().is_some_and(|s| runtime::ascii(s, 3)) {
-            return Err(Error::validation("Invalid posting confirmation"));
-        }
+    fields(
+        body,
+        &[
+            "customer",
+            "date",
+            "reference",
+            "order",
+            "type",
+            "lines",
+            "days",
+            "carriage",
+            "carriageVat",
+            "lateCharge",
+            "lateChargeDays",
+            "abortOnWarning",
+            "creditFor",
+            "extra",
+            "extraVat",
+        ],
+    )?;
+    let stores = Stores::open(
+        data,
+        &[
+            ("system", true),
+            ("salesled", false),
+            ("delivery", false),
+            ("invoice", true),
+            ("stockctl", true),
+            ("staudit", true),
+            ("analysis", true),
+            ("value", true),
+            ("openitm3", false),
+        ],
+    )?;
+    let connection = &stores.connection;
+    defaults(connection)?;
+    if invoice.is_none() {
+        // sl910 initializes open items before entry, even when no invoice is stored.
+        connection.execute("UPDATE system SET file_status__19=1 WHERE slot=1", [])?;
     }
-    let confirm = if input.contains_key("confirm") {
-        text(&input, "confirm").to_ascii_uppercase()
-    } else {
-        "YES".into()
-    };
-    if confirm != "YES" && confirm != "NO" {
-        return Err(Error::refusal("NOT_POSTED", ""));
-    }
-    state.sales(&headers,|connection,system| {
-        defaults::ensure_stock_defaults(connection,&state.data,system)?;
-        for (name,write) in [("invoice",true),("openitm2",true)] {runtime::attach(connection,&state.data,name,write)?;}
-        if integer(system,"file_status__15")!=0 {runtime::attach(connection,&state.data,"analysis",true)?;runtime::attach(connection,&state.data,"value",true)?;}
-        if confirm=="YES" {
-            runtime::attach(connection,&state.data,"salesled",true).map_err(|_|Error::refusal("SL135",if state.data.join("salesled.db").exists(){"SL135 Error On Re/write Sales File  30 Permanent Error / SL002 Note error and hit return"}else{"SL135 Error On Re/write Sales File  35 File Not Found / SL002 Note error and hit return"}))?;
-            runtime::attach(connection,&state.data,"openitm3",true)?;
-            if integer(system,"level_1")==1 {runtime::attach(connection,&state.data,"batch",true)?;runtime::attach(connection,&state.data,"posting",true)?;}
-        }
-        let (answer,bytes)=runtime::atomic(connection,||post_run(connection,system,&confirm))?;
-        if let Some(bytes)=bytes {invoice_print::write(&state.data,"prt-1",&bytes)?;}
-        Ok(answer)
-    }).map(Json)
-}
-fn post_run(
-    connection: &Connection,
-    system: &Record,
-    confirm: &str,
-) -> Result<(Value, Option<Vec<u8>>)> {
-    let mut messages = Vec::new();
-    let mut specials = [(Decimal::ZERO, 0i64); 4];
-    let mut header_analysed = false;
-    for h in all_headers(connection)? {
-        if integer(&h, "ih_type") == 4 {
-            continue;
-        }
-        if text(&h, "ih_status") == "P" || text(&h, "ih_status_l") != "L" {
-            if messages.is_empty() {
-                messages.push("SL122 Unprinted Invoices Exist. Correct & Run Again");
-                messages.push("SL002 Note error and hit return");
-            }
-            continue;
-        }
-        let typ = integer(&h, "ih_type");
-        if !text(&h, "ih_status").eq_ignore_ascii_case("z") {
-            let mut oi=json!({"oi_nos":text(&h,"ih_nos"),"oi_check":integer(&h,"ih_check"),"oi_invoice":integer(&h,"ih_invoice"),"oi_date":integer(&h,"ih_date"),"oi_b_nos":0,"oi_b_item":0,"oi_type":typ,"oi_description":text(&h,"ih_order"),"oi_hold_flag":"","oi_unapl":"","oi_paid":"0.00","oi_status":0,"oi_deduct_days":integer(&h,"ih_deduct_days"),"oi_deduct_amt":text(&h,"ih_deduct_amt"),"oi_deduct_vat":text(&h,"ih_deduct_vat"),"oi_days":0,"oi_cr":0,"oi_applied":"","oi_date_cleared":0}).as_object().cloned().unwrap();
-            for suffix in [
-                "p_c", "net", "extra", "carriage", "vat", "discount", "e_vat", "c_vat",
-            ] {
-                oi.insert(format!("oi_{suffix}"), h[&format!("ih_{suffix}")].clone());
-            }
-            let ordinal: i64 = connection.query_row(
-                "SELECT COALESCE(MAX(ordinal),0)+1 FROM openitm2.openitm2",
-                [],
-                |r| r.get(0),
-            )?;
-            oi.insert("ordinal".into(), json!(ordinal));
-            runtime::save(connection, "openitm2.openitm2", &oi, true, "ordinal")?;
-            connection.execute(
-            "UPDATE invoice.invoice_header SET ih_status='Z',ih_status_a='A' WHERE ih_invoice=?",
-            [integer(&h, "ih_invoice")],
+    let result = (|| {
+        let mut sys = system(connection)?;
+        let mut record = if let Some(invoice) = invoice {
+            header(connection, invoice)?
+        } else {
+            blank(connection, "invoice_header")?
+        };
+        let invoice_date = day(
+            body,
+            if invoice.is_some() {
+                number(&record, "ih_date")
+            } else {
+                number(&sys, "run_date")
+            },
         )?;
-            if typ == 2 {
-                let mut sys4 =
-                    runtime::one(connection, "SELECT * FROM system_4 WHERE slot=4", &[])?
-                        .ok_or_else(|| Error::store("Missing system totals"))?;
-                let n = number(&sys4, "sl_invoices_this_month") + amounts(&h).2;
-                put(&mut sys4, "sl_invoices_this_month", n);
-                runtime::save(connection, "system_4", &sys4, false, "slot")?;
+        let shown_customer = string(body, "customer", &customer(&record), 7)?;
+        let code = shown_customer.to_ascii_uppercase();
+        let account = store::rows(
+            connection,
+            "SELECT * FROM salesled WHERE sales_key=?",
+            &[&code],
+        )?
+        .pop()
+        .ok_or_else(|| {
+            Error::refusal(
+                if invoice.is_some() {
+                    "CUSTOMER_NOT_FOUND"
+                } else {
+                    "NO_SUCH_CUSTOMER"
+                },
+                if invoice.is_some() {
+                    ""
+                } else {
+                    "No such Customer"
+                },
+            )
+        })?;
+        let typ = integer(
+            body,
+            "type",
+            if invoice.is_some() {
+                number(&record, "ih_type")
+            } else {
+                2
+            },
+            1,
+        )?;
+        match typ {
+            0 => return Err(Error::refusal("TYPE_ZERO_RESTARTS", "")),
+            3 => return Err(Error::refusal("CREDIT_NOTES_NOT_DRIVEN", "")),
+            1 | 2 | 4 => {}
+            _ => return Err(Error::refusal("TYPE_REJECTED", "0")),
+        }
+        let mut warnings = Vec::<String>::new();
+        if typ == 2 {
+            let balance = amount(&account, "sales_current") - amount(&account, "sales_unapplied");
+            if balance > Decimal::ZERO
+                && number(&sys, "run_date") - number(&account, "sales_last_inv")
+                    > number(&account, "sales_credit")
+            {
+                warnings.push("Overdue Balance <<<".into());
+            }
+            if balance > Decimal::from(number(&account, "sales_limit")) {
+                warnings.push("Balance Exceeds Credit Limit <<<".into());
+            }
+            if number(&account, "sales_credit") == 0 || number(&account, "sales_limit") == 0 {
+                warnings.push("No Longer an Account Customer <<<".into());
             }
         }
-        // The 134-byte header does not hold ih-update. sl055 retains its first
-        // header's analysis flag in memory when reading later headers in this run.
-        if !header_analysed {
-            let vat = number(&h, "ih_vat") + number(&h, "ih_c_vat") + number(&h, "ih_e_vat");
-            let vi = if typ == 1 { 1 } else { 0 };
-            if !vat.is_zero() {
-                specials[vi].0 += vat;
-                specials[vi].1 += 1;
-            }
-            for (i, col) in [(2, "ih_carriage"), (3, "ih_deduct_amt")] {
-                let n = number(&h, col);
-                if !n.is_zero() {
-                    specials[i].0 += n;
-                    specials[i].1 += 1;
+        if body
+            .get("abortOnWarning")
+            .is_some_and(|v| !v.is_boolean() && !v.is_null())
+        {
+            return Err(Error::validation());
+        }
+        if body.get("abortOnWarning").and_then(Value::as_bool) == Some(true) && !warnings.is_empty()
+        {
+            return Err(Error::refusal("ABORTED_ON_WARNING", &warnings.join(" / ")));
+        }
+        let invoice_no = invoice.unwrap_or(number(&sys, "next_invoice"));
+        let old_lines = if invoice.is_some() {
+            lines(connection, invoice_no)?
+        } else {
+            vec![]
+        };
+        let mut priced = Vec::new();
+        let mut stored_lines = Vec::new();
+        let mut total_net = Decimal::ZERO;
+        let mut total_vat = Decimal::ZERO;
+        let mut previous_vat = 0;
+        if let Some(input_lines) = body.get("lines") {
+            let input_lines = if input_lines.is_null() {
+                &[][..]
+            } else {
+                input_lines
+                    .as_array()
+                    .ok_or_else(Error::validation)?
+                    .as_slice()
+            };
+            for (index, line) in input_lines.iter().enumerate() {
+                fields(line, &["item", "quantity", "discount", "vat"])?;
+                let existing = old_lines.get(index);
+                // New lines display the previous product; explicitly clearing it still ends entry.
+                let default_item = existing
+                    .or_else(|| stored_lines.last())
+                    .map(|record| text(record, "il_product"))
+                    .unwrap_or("");
+                let shown_item = string(line, "item", default_item, 13)?;
+                let item = shown_item.to_ascii_uppercase();
+                if item.is_empty() {
+                    break;
                 }
+                let stock = store::rows(connection, stock_lookup_sql(&item), &[&item])?
+                    .pop()
+                    .ok_or_else(|| Error::refusal("ITEM_NOT_ON_FILE", "Not on File"))?;
+                let qty = integer(line, "quantity", number(&stock, "stock_held"), 5)?;
+                if invoice.is_some() {
+                    if existing.is_some_and(|record| text(record, "il_product") != item) {
+                        return Err(Error::refusal("ITEM_NOT_ON_FILE", "Not on File"));
+                    }
+                    let old = old_lines
+                        .get(index)
+                        .map(|r| number(r, "il_qty"))
+                        .unwrap_or(0);
+                    return Err(Error::refusal("AMEND_QUANTITY_LOOP", &format!("{old:05}")));
+                }
+                if qty == 0 {
+                    return Err(Error::refusal("ZERO_QUANTITY", ""));
+                }
+                if qty > number(&stock, "stock_held") {
+                    return Err(Error::refusal(
+                        "QUANTITY_ABOVE_STOCK_HELD",
+                        &format!("{:05}", number(&stock, "stock_held")),
+                    ));
+                }
+                let unit = amount(&stock, "stock_retail");
+                let base = unit * Decimal::from(qty);
+                if base >= dec("10000000") {
+                    return Err(Error::refusal("SizEr", "SizEr"));
+                }
+                let discount =
+                    input_money(line, "discount", amount(&account, "sales_discount"), 2)?;
+                let discount_value = (base * discount / Decimal::from(100))
+                    .round_dp_with_strategy(2, RoundingStrategy::ToZero);
+                let line_net = base - discount_value;
+                let vat_code = integer(line, "vat", previous_vat, 1)?;
+                if vat_code > 3 {
+                    return Err(Error::refusal("VAT_CODE_REJECTED", &vat_code.to_string()));
+                }
+                previous_vat = vat_code;
+                let rate = if vat_code == 0 {
+                    Decimal::ZERO
+                } else {
+                    amount(&sys, &format!("vat_rate_{vat_code}"))
+                };
+                let line_vat = rounded(line_net * rate / Decimal::from(100));
+                let description = text(&stock, "stock_desc");
+                priced.push(json!({"item":shown_item,"description":description,"quantity":qty,"unitPrice":money(unit),"discount":format!("{discount:05.2}"),"vat":vat_code}));
+                let rec = json!({"il_invoice":invoice_no,"il_letter":"","il_line":index+1,"il_product":item,"il_pa":format!("{}{}",text(&stock,"stock_sa_first"),text(&stock,"stock_sa_second")),"il_qty":qty as i16,"il_type":typ.to_string(),"il_description":description,"il_net":money(line_net),"il_unit":money(unit),"il_discount":money(discount),"il_vat":money(line_vat),"il_vat_code":vat_code,"il_update":""});
+                stored_lines.push(rec.as_object().unwrap().clone());
+                total_net += line_net;
+                total_vat += line_vat;
             }
-            header_analysed = true;
-        }
-        for line in lines(connection, integer(&h, "ih_invoice"))? {
-            if text(&line, "il_update") == "Z" {
-                continue;
+        } else if invoice.is_some() {
+            stored_lines = old_lines;
+            total_net = amount(&record, "ih_net");
+            total_vat = amount(&record, "ih_vat");
+            for line in &stored_lines {
+                priced.push(json!({"item":text(line,"il_product"),"description":text(line,"il_description"),"quantity":number(line,"il_qty"),"unitPrice":text(line,"il_unit"),"discount":format!("{:05.2}",amount(line,"il_discount")),"vat":number(line,"il_vat_code")}));
             }
-            add_value(connection, text(&line, "il_pa"), number(&line, "il_net"), 1)?;
-            connection.execute(
-                "UPDATE invoice.invoice_line SET il_update='Z' WHERE il_invoice=? AND il_line=?",
-                [integer(&line, "il_invoice"), integer(&line, "il_line")],
-            )?;
         }
+        if stored_lines.is_empty() {
+            return Err(Error::refusal("NO_LINES", ""));
+        }
+        let days = if typ == 2 {
+            integer(body, "days", number(&account, "sales_credit"), 2)?
+        } else if typ == 4 {
+            number(&sys, "pf_retention")
+        } else {
+            0
+        };
+        let carriage = input_money(body, "carriage", Decimal::ZERO, 7)?;
+        let computed_carriage_vat =
+            rounded(carriage * amount(&sys, "vat_rate_1") / Decimal::from(100))
+                % Decimal::from(1000000);
+        let carriage_vat = input_money(body, "carriageVat", computed_carriage_vat, 6)?;
+        let late = typ == 2 && number(&account, "sales_late") == 1;
+        let late_charge_display = if late {
+            input_money(
+                body,
+                "lateCharge",
+                (total_net / Decimal::from(10))
+                    .max(Decimal::from(4))
+                    .round_dp_with_strategy(2, RoundingStrategy::ToZero),
+                7,
+            )?
+        } else {
+            Decimal::ZERO
+        };
+        let late_charge = late_charge_display % Decimal::from(1000);
+        let late_days = if late {
+            integer(body, "lateChargeDays", days, 2)?
+        } else {
+            0
+        };
+        put(&mut record, "ih_invoice", invoice_no);
+        put(&mut record, "ih_type", typ);
+        put(&mut record, "ih_date", invoice_date);
+        put(&mut record, "ih_nos", &code[..6.min(code.len())]);
+        put(
+            &mut record,
+            "ih_check",
+            code.chars()
+                .nth(6)
+                .and_then(|c| c.to_digit(10))
+                .unwrap_or(0),
+        );
+        for (field, column) in [("reference", "ih_ref"), ("order", "ih_order")] {
+            let value = string(body, field, text(&record, column), 10)?;
+            put(&mut record, column, value);
+        }
+        for (key, value) in [
+            ("ih_net", total_net),
+            ("ih_vat", total_vat),
+            ("ih_carriage", carriage),
+            ("ih_c_vat", carriage_vat),
+            ("ih_deduct_amt", late_charge),
+            ("ih_deduct_vat", Decimal::ZERO),
+            ("ih_p_c", Decimal::ZERO),
+            ("ih_extra", Decimal::ZERO),
+            ("ih_e_vat", Decimal::ZERO),
+            ("ih_discount", Decimal::ZERO),
+        ] {
+            put(&mut record, key, money(value));
+        }
+        put(&mut record, "ih_lines", stored_lines.len());
+        put(&mut record, "ih_days", days);
+        put(&mut record, "ih_deduct_days", late_days);
+        put(&mut record, "ih_status", "P");
+        store::insert(connection, "invoice_header", &record)?;
+        for line in &stored_lines {
+            store::insert(connection, "invoice_line", line)?;
+            if invoice.is_none() {
+                let item = text(line, "il_product");
+                let mut stock = one(connection, stock_lookup_sql(item), &[&item])?;
+                let qty = number(line, "il_qty");
+                let cost = amount(&stock, "stock_cost");
+                let mut held = number(&stock, "stock_held") - if typ == 4 { 0 } else { qty };
+                if held < 0 {
+                    let presales = number(&stock, "stock_pre_sales") - held;
+                    put(&mut stock, "stock_pre_sales", presales);
+                    held = 0;
+                }
+                put(&mut stock, "stock_held", held);
+                put(&mut stock, "stock_value", money(Decimal::from(held) * cost));
+                store::insert(connection, "stockctl", &stock)?;
+                let ordinal = connection.query_row(
+                    "SELECT COALESCE(MAX(ordinal),0)+1 FROM staudit",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                let audit = json!({"ordinal":ordinal,"audit_type":3,"audit_invoice_po":invoice_no,"audit_cr_for_invoice":0,"audit_stock_key":item,"audit_desc":text(line,"il_description"),"audit_process_date":date(number(&record,"ih_date")).format("%d/%m/%Y").to_string(),"audit_reverse_transaction":0,"audit_transaction_qty":qty,"audit_unit_cost":"0.0000","audit_stock_value_change":money(if typ==4{Decimal::ZERO}else{-Decimal::from(qty)*cost}),"audit_no":number(&sys,"stk_audit_no")});
+                store::insert(connection, "staudit", audit.as_object().unwrap())?;
+                put(&mut sys, "stk_activity_rep_run", 0);
+            }
+        }
+        if invoice.is_none() {
+            put(&mut sys, "next_invoice", invoice_no + 1);
+        }
+        put(&mut sys, "s_flag_i", 1);
+        put(&mut sys, "file_status__19", 1);
+        store::insert(connection, "system", &sys)?;
+        let result = json!({"invoice":invoice_no,"customer":shown_customer,"type":kind(&record),"lines":priced,"warnings":warnings,"net":money(total_net),"vat":money(total_vat),"gross":money(total_net+total_vat),"days":days,"carriage":money(carriage),"carriageVat":money(if late{carriage_vat}else{computed_carriage_vat}),"lateCharge":if late{json!(money(late_charge_display))}else{Value::Null},"lateChargeDays":if late{json!(days)}else{Value::Null},"totalNet":if late{json!(money(net(&record)))}else{Value::Null},"totalVat":if late{json!(money(vat(&record)))}else{Value::Null},"total":if late{json!(money(net(&record)+vat(&record)))}else{Value::Null}});
+        Ok(result)
+    })();
+    if !result
+        .as_ref()
+        .is_err_and(|error| error.code == "STORE_ERROR")
+    {
+        stores.finish()?;
     }
-    for (i, code) in ["vo", "vp", "zc", "zd"].iter().enumerate() {
-        add_value(connection, code, specials[i].0, specials[i].1)?;
+    result
+}
+fn report_totals(proof: bool) -> Value {
+    let mut totals = json!({});
+    for typ in ["Receipts", "Invoices", "Credit Notes"] {
+        totals[typ] = if proof {
+            json!({"goods":"0.00","discount":"0.00","promptPay":"0.00","carriage":"0.00","net":"0.00","vat":"0.00","gross":"0.00"})
+        } else {
+            json!({"net":"0.00","vat":"0.00","gross":"0.00"})
+        };
     }
-    connection.execute("UPDATE system SET file_status__18=1 WHERE slot=1", [])?;
-    if confirm == "NO" {
-        return Ok((json!({"messages":messages,"posting":null}), None));
+    if !proof {
+        totals["lateDeductions"] = json!("0.00");
     }
-    let mut entries = Vec::new();
-    let mut totals = [[Decimal::ZERO; 3]; 3];
-    let batch = integer(system, "next_batch");
-    let start = integer(system, "postings") + 1;
-    let mut slot = start;
-    let mut batch_items = 0;
-    for oi in runtime::rows(
+    totals
+}
+fn total_add(totals: &mut Value, typ: &str, key: &str, value: Decimal) {
+    let old = dec(totals[typ][key].as_str().unwrap_or("0"));
+    totals[typ][key] = json!(money(old + value));
+}
+/// Produce the unposted invoice proof without changing the invoice print file.
+pub fn proof(data: &Path) -> Result<Value> {
+    let stores = Stores::open(
+        data,
+        &[
+            ("system", true),
+            ("invoice", false),
+            ("salesled", false),
+            ("analysis", false),
+        ],
+    )?;
+    let connection = &stores.connection;
+    let sys = system(connection)?;
+    if number(&sys, "file_status__16") == 0
+        && store::rows(connection, "SELECT * FROM invoice_header LIMIT 1", &[])?.is_empty()
+    {
+        return Err(Error::refusal(
+            "SL120",
+            "SL120 No Transactions to proof! ...Press return for menu.",
+        ));
+    }
+    let mut totals = report_totals(true);
+    let mut entries = vec![];
+    let mut vats = vec![];
+    let mut missing_customers = false;
+    for code in 1..=3 {
+        vats.push(json!({"code":code,"rate":text(&sys,&format!("vat_rate_{code}")),"receipts":"0.00","invoices":"0.00","creditNotes":"0.00"}));
+    }
+    for record in store::rows(
         connection,
-        "SELECT * FROM openitm2.openitm2 ORDER BY ordinal",
+        "SELECT * FROM invoice_header WHERE ih_status!='Z' AND ih_type!=4 ORDER BY ih_invoice,ih_letter",
         &[],
     )? {
-        let key = format!("{}{}", text(&oi, "oi_nos"), integer(&oi, "oi_check"));
-        let mut cust = customer(connection, &key, false)?;
-        let typ = integer(&oi, "oi_type");
-        let group = (typ - 1) as usize;
-        let goods = number(&oi, "oi_net") + number(&oi, "oi_extra");
-        let net = goods
-            + number(&oi, "oi_carriage")
-            + number(&oi, "oi_discount")
-            + number(&oi, "oi_deduct_amt");
-        let vat = number(&oi, "oi_vat")
-            + number(&oi, "oi_c_vat")
-            + number(&oi, "oi_e_vat")
-            + number(&oi, "oi_deduct_vat");
-        let gross = net + vat;
-        let old = number(&cust, "sales_current") - number(&cust, "sales_unapplied");
-        let activity = integer(&cust, "sales_activety") + 1;
-        let average = trunc(
-            (Decimal::from(integer(&cust, "sales_activety") * integer(&cust, "sales_average"))
-                + trunc(goods, 0))
-                / Decimal::from(activity),
-            0,
-        );
-        cust.insert("sales_activety".into(), json!(activity % 10000));
-        cust.insert(
-            "sales_average".into(),
-            json!(average.to_string().parse::<i64>().unwrap_or(0)),
-        );
-        // Quarter zero aliases sales-last in the original OCCURS layout.
-        let quarter = integer(system, "current_quarter");
-        let turnover = if quarter == 0 {
-            "sales_last".into()
-        } else {
-            format!("turnover_q{quarter}")
-        };
-        let turnover_value = number(&cust, &turnover) + goods;
-        put(&mut cust, &turnover, turnover_value);
+        let account = store::rows(
+            connection,
+            "SELECT * FROM salesled WHERE sales_key=?",
+            &[&customer(&record)],
+        )?
+        .pop();
+        missing_customers |= account.is_none();
+        let name = account
+            .as_ref()
+            .map(|account| text(account, "sales_name"))
+            .unwrap_or("!! Customer Unknown");
+        let typ = number(&record, "ih_type");
+        let label = if typ == 1 { "Receipts" } else { "Invoices" };
+        let vat_field = if typ == 1 { "receipts" } else { "invoices" };
+        let additional = amount(&record, "ih_c_vat") + amount(&record, "ih_e_vat");
+        let current = dec(vats[0][vat_field].as_str().unwrap_or("0"));
+        vats[0][vat_field] = json!(money(current + additional));
+        let mut analysis = vec![];
+        for line in lines(connection, number(&record, "ih_invoice"))? {
+            analysis.push(json!({"code":text(&line,"il_pa"),"value":text(&line,"il_net"),"vat":number(&line,"il_vat_code")}));
+            let code = number(&line, "il_vat_code");
+            if (1..=3).contains(&code) {
+                let field = if typ == 1 { "receipts" } else { "invoices" };
+                let old = dec(vats[code as usize - 1][field].as_str().unwrap_or("0"));
+                vats[code as usize - 1][field] = json!(money(old + amount(&line, "il_vat")));
+            }
+        }
+        let mut entry = json!({"number":number(&record,"ih_invoice"),"date":date(number(&record,"ih_date")).to_string(),"customer":customer(&record),"name":name,"type":if typ==1{"Receipt"}else{"Invoice"},"goods":text(&record,"ih_net"),"net":money(net(&record)),"vat":money(vat(&record)),"gross":money(net(&record)+vat(&record)),"analysis":analysis});
+        entry["name"] = json!(name.chars().take(25).collect::<String>().trim_end());
+        if amount(&record, "ih_deduct_amt") != Decimal::ZERO {
+            entry["lateCharge"] = json!(text(&record, "ih_deduct_amt"));
+        }
+        entries.push(entry);
+        for (key, value) in [
+            ("goods", amount(&record, "ih_net")),
+            ("discount", amount(&record, "ih_extra")),
+            ("promptPay", amount(&record, "ih_deduct_amt")),
+            ("carriage", amount(&record, "ih_carriage")),
+            ("net", net(&record)),
+            ("vat", vat(&record)),
+            ("gross", net(&record) + vat(&record)),
+        ] {
+            total_add(&mut totals, label, key, value);
+        }
+    }
+    connection.execute("UPDATE system SET run_date=run_date", [])?;
+    let mut result = json!({"entries":entries,"totals":totals,"vat":vats});
+    let pending = data.join("proof-print.tmp");
+    std::fs::write(
+        &pending,
+        proof_report(connection, &sys, &result, missing_customers)?,
+    )?;
+    for entry in result["entries"].as_array_mut().into_iter().flatten() {
+        if let Some(analysis) = entry["analysis"].as_array_mut() {
+            analysis.truncate(1);
+        }
+    }
+    stores.finish()?;
+    std::fs::rename(pending, data.join("prt-1"))?;
+    Ok(result)
+}
+fn sales_value(
+    connection: &rusqlite::Connection,
+    first: &str,
+    second: &str,
+) -> Result<Record> {
+    if let Some(record) = store::rows(
+        connection,
+        "SELECT * FROM value WHERE va_system='S' AND va_first=? AND va_second=?",
+        &[&first, &second],
+    )?
+    .pop()
+    {
+        return Ok(record);
+    }
+    let mut analysis = store::rows(
+        connection,
+        "SELECT * FROM analysis WHERE pa_system='S' AND pa_first=? AND pa_second=?",
+        &[&first, &second],
+    )?
+    .pop();
+    if analysis.is_none() {
+        // sl055 creates emergency analysis metadata rather than refusing the invoice.
+        let record = json!({"pa_system":"S","pa_first":first,"pa_second":second,"pa_gl":0,"pa_desc":"Emergency Name","pa_print":""});
+        store::insert(connection, "analysis", record.as_object().unwrap())?;
+        if !second.is_empty() {
+            connection.execute(
+                "INSERT OR IGNORE INTO analysis (pa_system,pa_first,pa_second,pa_gl,pa_desc,pa_print) VALUES ('S',?,'',0,'Emergency Name','')",
+                [&first],
+            )?;
+        }
+        analysis = Some(record.as_object().unwrap().clone());
+    }
+    let analysis = analysis.unwrap();
+    let mut record = blank(connection, "value")?;
+    for field in ["system", "first", "second", "gl", "desc", "print"] {
+        put(&mut record, &format!("va_{field}"), analysis[&format!("pa_{field}")].clone());
+    }
+    for field in ["va_v_this", "va_v_last", "va_v_year"] {
+        put(&mut record, field, "0.00");
+    }
+    if !second.is_empty()
+        && !store::rows(
+            connection,
+            "SELECT * FROM analysis WHERE pa_system='S' AND pa_first=? AND pa_second=''",
+            &[&first],
+        )?
+        .is_empty()
+    {
+        let group = sales_value(connection, first, "")?;
+        store::insert(connection, "value", &group)?;
+    }
+    Ok(record)
+}
+fn value_add(
+    connection: &rusqlite::Connection,
+    code: &str,
+    value: Decimal,
+    count: i64,
+) -> Result<bool> {
+    let first = code.get(..1).unwrap_or("").trim_end();
+    let second = code.get(1..).unwrap_or("").trim_end();
+    let mut records = vec![sales_value(connection, first, second)?];
+    // A blank second code is already the group record: count it only once.
+    if !second.is_empty() {
+        records.extend(store::rows(
+            connection,
+            "SELECT * FROM value WHERE va_system='S' AND va_first=? AND va_second=''",
+            &[&first],
+        )?);
+    }
+    let group_updated = records.len() > 1;
+    for mut record in records {
+        for field in ["va_v_this", "va_v_year"] {
+            add(&mut record, field, value);
+        }
+        for field in ["va_t_this", "va_t_year"] {
+            let total = number(&record, field) + count;
+            put(&mut record, field, total);
+        }
+        store::insert(connection, "value", &record)?;
+    }
+    Ok(group_updated)
+}
+/// Perform both posting stages inside one multi-store transaction.
+pub fn post(data: &Path, body: &Value) -> Result<Value> {
+    fields(body, &["confirm"])?;
+    let confirm = string(body, "confirm", "YES", 3)?.to_ascii_uppercase();
+    let stores = Stores::open(
+        data,
+        &[
+            ("system", true),
+            ("invoice", true),
+            ("salesled", true),
+            ("openitm2", true),
+            ("openitm3", true),
+            ("analysis", true),
+            ("value", true),
+            ("batch", true),
+            ("posting", true),
+        ],
+    )?;
+    let connection = &stores.connection;
+    let mut sys = system(connection)?;
+    defaults(connection)?;
+    let records = store::rows(
+        connection,
+        "SELECT * FROM invoice_header WHERE ih_type!=4 ORDER BY ih_invoice,ih_letter",
+        &[],
+    )?;
+    let unprinted = records
+        .iter()
+        .any(|r| text(r, "ih_status") == "P" || text(r, "ih_status_l") != "L");
+    let mut specials_done = false;
+    for mut record in records {
+        if text(&record, "ih_status") == "P" || text(&record, "ih_status_l") != "L" {
+            continue;
+        }
+        let typ = number(&record, "ih_type");
+        for (code, value) in [
+            (if typ == 1 { "vp" } else { "vo" }, vat(&record)),
+            ("zc", amount(&record, "ih_carriage")),
+            ("zd", amount(&record, "ih_deduct_amt")),
+        ] {
+            if !specials_done && value != Decimal::ZERO {
+                value_add(connection, code, value, 1)?;
+            }
+        }
+        specials_done = true;
+        for mut line in lines(connection, number(&record, "ih_invoice"))? {
+            if text(&line, "il_update") != "Z" {
+                // sl055 reaches the line marker only after updating a parent group.
+                if value_add(connection, text(&line, "il_pa"), amount(&line, "il_net"), 1)? {
+                    put(&mut line, "il_update", "Z");
+                    store::insert(connection, "invoice_line", &line)?;
+                }
+            }
+        }
+        // sl055 revisits unanalysed lines even when their header is already applied.
+        if text(&record, "ih_status") == "Z" {
+            continue;
+        }
+        let mut oi = blank(connection, "openitm2")?;
+        for field in [
+            "nos",
+            "check",
+            "invoice",
+            "date",
+            "p_c",
+            "net",
+            "extra",
+            "carriage",
+            "vat",
+            "discount",
+            "e_vat",
+            "c_vat",
+            "type",
+            "deduct_amt",
+            "deduct_vat",
+            "deduct_days",
+        ] {
+            put(
+                &mut oi,
+                &format!("oi_{field}"),
+                record[&format!("ih_{field}")].clone(),
+            );
+        }
+        put(&mut oi, "oi_paid", "0.00");
+        put(&mut oi, "oi_description", text(&record, "ih_order"));
+        let ordinal =
+            connection.query_row("SELECT COALESCE(MAX(ordinal),0)+1 FROM openitm2", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+        put(&mut oi, "ordinal", ordinal);
+        store::insert(connection, "openitm2", &oi)?;
+        put(&mut record, "ih_status", "Z");
+        put(&mut record, "ih_status_a", "A");
+        store::insert(connection, "invoice_header", &record)?;
         if typ == 2 {
-            let current = number(&cust, "sales_current") + gross;
-            put(&mut cust, "sales_current", current);
+            let mut fourth = one(connection, "SELECT * FROM system_4 WHERE slot=4", &[])?;
+            add(
+                &mut fourth,
+                "sl_invoices_this_month",
+                net(&record) + vat(&record),
+            );
+            store::insert(connection, "system_4", &fourth)?;
         }
-        cust.insert("sales_last_inv".into(), oi["oi_date"].clone());
+    }
+    put(&mut sys, "file_status__18", 1);
+    if confirm != "YES" {
+        store::insert(connection, "system", &sys)?;
+        stores.finish()?;
+        if unprinted {
+            return Err(Error::refusal(
+                "SL122",
+                "SL122 Unprinted Invoices Exist. Correct & Run Again / SL002 Note error and hit return",
+            ));
+        }
+        return Ok(json!({"messages":[],"posting":null}));
+    }
+    let mut records = vec![];
+    for queued in store::rows(connection, "SELECT * FROM openitm2 ORDER BY ordinal", &[])? {
+        records.push(header(connection, number(&queued, "oi_invoice"))?);
+    }
+    let mut entries = vec![];
+    let mut totals = report_totals(false);
+    let mut batch = blank(connection, "batch")?;
+    let batch_no = number(&sys, "next_batch");
+    let mut slot = number(&sys, "postings") + 1;
+    for (key, value) in [
+        ("ledger", json!(3)),
+        ("batch_nos", json!(batch_no)),
+        ("batch_start", json!(slot)),
+        ("bcycle", json!(number(&sys, "cyclea"))),
+        ("entered", json!(number(&sys, "run_date"))),
+        ("description", json!("Sales Ledger Invoices")),
+        ("convention", json!("CR")),
+        ("batch_def_code", json!("SL")),
+        ("batch_def_vat", json!("O")),
+    ] {
+        put(&mut batch, key, value);
+    }
+    for field in ["input_gross", "input_vat", "actual_gross", "actual_vat"] {
+        put(&mut batch, field, "0.00");
+    }
+    connection.execute("DELETE FROM openitm2", [])?;
+    let mut missing_customers = false;
+    for mut record in records {
+        if text(&record, "ih_status") == "P" || text(&record, "ih_status_l") != "L" {
+            continue;
+        }
+        let typ = number(&record, "ih_type");
+        let invoice = number(&record, "ih_invoice");
+        let account = store::rows(
+            connection,
+            "SELECT * FROM salesled WHERE sales_key=?",
+            &[&customer(&record)],
+        )?
+        .pop();
+        let mut account = if let Some(account) = account {
+            account
+        } else {
+            missing_customers = true;
+            let mut account = blank(connection, "salesled")?;
+            for field in [
+                "sales_discount",
+                "sales_current",
+                "sales_last",
+                "sales_unapplied",
+                "turnover_q1",
+                "turnover_q2",
+                "turnover_q3",
+                "turnover_q4",
+            ] {
+                put(&mut account, field, "0.00");
+            }
+            put(&mut account, "sales_key", customer(&record));
+            put(&mut account, "sales_name", "*** Customer Unknown ***");
+            account
+        };
+        let old = amount(&account, "sales_current") - amount(&account, "sales_unapplied");
+        let goods = amount(&record, "ih_net") + amount(&record, "ih_extra");
+        let activity = number(&account, "sales_activety");
+        let average = (Decimal::from(activity * number(&account, "sales_average")) + goods)
+            / Decimal::from(activity + 1);
+        put(&mut account, "sales_activety", activity + 1);
+        put(&mut account, "sales_average", average.to_i64().unwrap_or(0));
+        let quarter = number(&sys, "current_quarter");
+        if (1..=4).contains(&quarter) {
+            add(&mut account, &format!("turnover_q{quarter}"), goods);
+        } else {
+            add(&mut account, "sales_last", goods);
+        }
+        put(&mut account, "sales_last_inv", number(&record, "ih_date"));
         if typ == 1 {
-            cust.insert("sales_last_pay".into(), oi["oi_date"].clone());
+            put(&mut account, "sales_last_pay", number(&record, "ih_date"));
+        } else {
+            add(&mut account, "sales_current", net(&record) + vat(&record));
         }
-        if integer(&cust, "sales_status") == 0 {
-            cust.insert("sales_status".into(), json!(1));
+        if number(&account, "sales_status") == 0 {
+            put(&mut account, "sales_status", 1);
         }
-        runtime::save(connection, "salesled.salesled", &cust, false, "sales_key")?;
-        let new_balance = number(&cust, "sales_current") - number(&cust, "sales_unapplied");
-        let mut stored = oi.clone();
-        stored.remove("ordinal");
-        runtime::save(connection, "openitm3.openitm3", &stored, true, "oi_invoice")?;
-        entries.push(json!({"number":integer(&oi,"oi_invoice"),"date":iso_day(integer(&oi,"oi_date")),"customer":key,"name":text(&cust,"sales_name").chars().take(25).collect::<String>(),"type":report_kind(typ),"oldBalance":money(old),"newBalance":money(new_balance),"deduction":null,"net":money(net),"vat":money(vat),"gross":money(gross)}));
-        totals[group][0] += net;
-        totals[group][1] += vat;
-        totals[group][2] += gross;
-        if integer(system, "level_1") == 1 {
-            batch_items += 1;
-            let date = display_day(integer(&oi, "oi_date"));
-            let post=json!({"slot":slot,"batch":batch,"post_number":batch_items,"post_code":"SL","post_date":format!("{}{}",&date[..6],&date[8..]),"post_dr":integer(system,"s_debtors"),"dr_pc":0,"post_cr":integer(system,"sl_sales_ac"),"cr_pc":0,"post_amount":money(net),"post_legend":format!("{} : {}",integer(&oi,"oi_invoice"),text(&cust,"sales_name")).chars().take(32).collect::<String>(),"vat_ac":integer(system,"vat_ac"),"vat_pc":0,"post_vat_side":"CR","vat_amount":money(vat)}).as_object().cloned().unwrap();
-            runtime::save(connection, "posting.posting", &post, true, "slot")?;
-            slot += 1;
+        let new = amount(&account, "sales_current") - amount(&account, "sales_unapplied");
+        store::insert(connection, "salesled", &account)?;
+        let mut oi = blank(connection, "openitm3")?;
+        for field in [
+            "nos",
+            "check",
+            "invoice",
+            "date",
+            "p_c",
+            "net",
+            "extra",
+            "carriage",
+            "vat",
+            "discount",
+            "e_vat",
+            "c_vat",
+            "type",
+            "deduct_amt",
+            "deduct_vat",
+            "deduct_days",
+        ] {
+            put(
+                &mut oi,
+                &format!("oi_{field}"),
+                record
+                    .get(&format!("ih_{field}"))
+                    .cloned()
+                    .unwrap_or(json!(0)),
+            );
+        }
+        put(&mut oi, "oi_description", text(&record, "ih_order"));
+        put(&mut oi, "oi_paid", "0.00");
+        store::insert(connection, "openitm3", &oi)?;
+        put(&mut record, "ih_status", "Z");
+        put(&mut record, "ih_status_a", "A");
+        store::insert(connection, "invoice_header", &record)?;
+        let count = number(&batch, "items") + 1;
+        put(&mut batch, "items", count);
+        for field in ["input_gross", "actual_gross"] {
+            add(&mut batch, field, net(&record));
+        }
+        for field in ["input_vat", "actual_vat"] {
+            add(&mut batch, field, vat(&record));
+        }
+        let posting = json!({"slot":slot,"batch":batch_no,"post_number":count,"post_code":"SL","post_date":date(number(&record,"ih_date")).format("%d/%m/%y").to_string(),"post_dr":number(&sys,"s_debtors"),"post_cr":number(&sys,"sl_sales_ac"),"post_amount":money(net(&record)),"post_legend":format!("{invoice} : {}",text(&account,"sales_name")),"dr_pc":0,"cr_pc":0,"vat_pc":0,"vat_ac":number(&sys,"vat_ac"),"vat_amount":money(vat(&record)),"post_vat_side":"CR"});
+        store::insert(connection, "posting", posting.as_object().unwrap())?;
+        slot += 1;
+        entries.push(json!({"number":invoice,"date":date(number(&record,"ih_date")).to_string(),"customer":customer(&record),"name":text(&account,"sales_name"),"type":if typ==1{"Receipt"}else{"Invoice"},"oldBalance":money(old),"newBalance":money(new),"deduction":null,"net":money(net(&record)),"vat":money(vat(&record)),"gross":money(net(&record)+vat(&record))}));
+        entries.last_mut().unwrap()["name"] = json!(
+            text(&account, "sales_name")
+                .chars()
+                .take(25)
+                .collect::<String>()
+                .trim_end()
+        );
+        for (key, value) in [
+            ("net", net(&record)),
+            ("vat", vat(&record)),
+            ("gross", net(&record) + vat(&record)),
+        ] {
+            total_add(
+                &mut totals,
+                if typ == 1 { "Receipts" } else { "Invoices" },
+                key,
+                value,
+            );
         }
     }
-    if integer(system, "level_1") == 1 {
-        let net = totals.iter().map(|r| r[0]).sum::<Decimal>();
-        let vat = totals.iter().map(|r| r[1]).sum::<Decimal>();
-        let row=json!({"ledger":3,"batch_nos":batch,"items":batch_items,"batch_status":0,"cleared_status":0,"bcycle":integer(system,"cyclea"),"entered":integer(system,"run_date"),"proofed":0,"posted":0,"stored":0,"input_gross":money(net),"input_vat":money(vat),"actual_gross":money(net),"actual_vat":money(vat),"description":"Sales Ledger Invoices","bdefault":0,"convention":"CR","batch_def_ac":0,"batch_def_pc":0,"batch_def_code":"SL","batch_def_vat":"O","batch_start":start}).as_object().cloned().unwrap();
-        runtime::save(connection, "batch.batch", &row, true, "batch_nos")?;
-        connection.execute(
-            "UPDATE system SET next_batch=next_batch+1,postings=? WHERE slot=1",
-            [slot],
-        )?;
-    }
-    connection.execute("DELETE FROM openitm2.openitm2", [])?;
-    connection.execute("UPDATE system SET file_status__18=0,file_status__19=1,s_flag_i=2,s_flag_a=1,oi_3_flag='Y' WHERE slot=1",[])?;
-    let mut total_json = Record::new();
-    for (group, name) in ["Receipts", "Invoices", "Credit Notes"].iter().enumerate() {
-        total_json.insert((*name).into(),json!({"net":money(totals[group][0]),"vat":money(totals[group][1]),"gross":money(totals[group][2])}));
-    }
-    total_json.insert("lateDeductions".into(), json!("0.00"));
-    let mut posting = json!({"entries":entries,"totals":total_json});
-    let bytes = invoice_print::posting(system, &posting);
-    // Credit-balance CR suffixes are printed, but are not recognized as entry rows by the legacy driver.
+    store::insert(connection, "batch", &batch)?;
+    put(&mut sys, "next_batch", batch_no + 1);
+    put(&mut sys, "postings", slot);
+    put(&mut sys, "s_flag_a", 1);
+    put(&mut sys, "s_flag_i", 2);
+    put(&mut sys, "oi_3_flag", "Y");
+    put(&mut sys, "file_status__19", 1);
+    put(&mut sys, "file_status__18", 0);
+    store::insert(connection, "system", &sys)?;
+    let mut posting = json!({"entries":entries,"totals":totals});
+    finish_with_print(
+        stores,
+        data,
+        "prt-1",
+        &posting_report_body(&sys, &posting),
+        &posting_report(&sys, &posting, missing_customers),
+    )?;
+    // The legacy answer omits CR-suffixed balance rows, but the printed report keeps them.
     posting["entries"].as_array_mut().unwrap().retain(|entry| {
-        !crate::cash_print::dec(&entry["oldBalance"]).is_sign_negative()
-            && !crate::cash_print::dec(&entry["newBalance"]).is_sign_negative()
+        let entry = entry.as_object().unwrap();
+        amount(entry, "oldBalance") >= Decimal::ZERO && amount(entry, "newBalance") >= Decimal::ZERO
     });
-    Ok((json!({"messages":messages,"posting":posting}), Some(bytes)))
+    Ok(
+        json!({"messages":if unprinted{vec!["SL122 Unprinted Invoices Exist. Correct & Run Again","SL002 Note error and hit return"]}else{vec![]},"posting":posting}),
+    )
+}
+fn report_row(cells: &[(usize, usize, String)]) -> String {
+    let mut line = vec![b' '; 132];
+    for (offset, width, value) in cells {
+        cell(&mut line, *offset, *width, value);
+    }
+    String::from_utf8(line).unwrap()
+}
+fn report_line(output: &mut String, line: &str, advance: usize) {
+    output.push_str(&"\n".repeat(advance));
+    output.push_str(&format!("{line:132}"));
+}
+fn cr(raw: &Value, width: usize) -> String {
+    let value = dec(raw.as_str().unwrap_or("0"));
+    format!(
+        "{:>number_width$}{}",
+        money(value.abs()),
+        if value < Decimal::ZERO { "CR" } else { "  " },
+        number_width = width - 2
+    )
+}
+fn report_header(output: &mut String, sys: &Record, proof: bool) {
+    report_line(
+        output,
+        &report_row(&[
+            (
+                0,
+                if proof { 49 } else { 54 },
+                if proof {
+                    "SL050 (3.01.10)".into()
+                } else {
+                    "SL060 (3.01.14)".into()
+                },
+            ),
+            (
+                if proof { 49 } else { 54 },
+                70,
+                if proof {
+                    "Unapplied Sales Transaction Report".into()
+                } else {
+                    "Invoice Posting Report".into()
+                },
+            ),
+            (124, 8, "Page   1".into()),
+        ]),
+        if proof { 1 } else { 0 },
+    );
+    report_line(
+        output,
+        &report_row(&[
+            (0, 54, text(sys, "usera").into()),
+            (
+                122,
+                10,
+                date(number(sys, "run_date")).format("%d/%m/%Y").to_string(),
+            ),
+        ]),
+        1,
+    );
+    report_line(
+        output,
+        if proof {
+            "  Number ---Date--- <------------Customer------------>  --Type--           Goods                 <---Net-->  <---Vat-->  <--Gross-> "
+        } else {
+            " Number     Date    <------------Customer------------>   Type    Old Balance  New Balance   Dedn     Net         Vat       Gross    "
+        },
+        2,
+    );
+    report_line(output, "", 1);
+}
+fn proof_report(
+    connection: &rusqlite::Connection,
+    sys: &Record,
+    result: &Value,
+    missing_customers: bool,
+) -> Result<String> {
+    let mut output = String::new();
+    report_header(&mut output, sys, true);
+    for entry in result["entries"].as_array().into_iter().flatten() {
+        let invoice = entry["number"].as_i64().unwrap_or(0);
+        let parsed = NaiveDate::parse_from_str(entry["date"].as_str().unwrap_or(""), "%Y-%m-%d")
+            .unwrap_or(date(number(sys, "run_date")));
+        report_line(
+            &mut output,
+            &report_row(&[
+                (0, 9, format!("{invoice:8} ")),
+                (9, 11, parsed.format("%d/%m/%Y ").to_string()),
+                (20, 8, entry["customer"].as_str().unwrap_or("").into()),
+                (28, 25, entry["name"].as_str().unwrap_or("").into()),
+                (58, 14, entry["type"].as_str().unwrap_or("").into()),
+                (72, 12, cr(&entry["goods"], 12)),
+                (97, 12, cr(&entry["net"], 12)),
+                (109, 12, cr(&entry["vat"], 12)),
+                (121, 12, cr(&entry["gross"], 12)),
+            ]),
+            2,
+        );
+        for (index, analysis) in entry["analysis"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            report_line(
+                &mut output,
+                &report_row(&[
+                    (
+                        46,
+                        12,
+                        if index == 0 {
+                            "Analysis".into()
+                        } else {
+                            "".into()
+                        },
+                    ),
+                    (58, 6, analysis["code"].as_str().unwrap_or("").into()),
+                    (
+                        64,
+                        8,
+                        if index == 0 {
+                            "Value".into()
+                        } else {
+                            "".into()
+                        },
+                    ),
+                    (72, 12, cr(&analysis["value"], 12)),
+                    (
+                        86,
+                        9,
+                        if index == 0 {
+                            "Vat Code".into()
+                        } else {
+                            "".into()
+                        },
+                    ),
+                    (95, 1, analysis["vat"].to_string()),
+                ]),
+                1,
+            );
+        }
+        if !entry["lateCharge"].is_null() {
+            report_line(
+                &mut output,
+                &report_row(&[
+                    (46, 12, "Late Charge".into()),
+                    (72, 12, cr(&entry["lateCharge"], 12)),
+                ]),
+                1,
+            );
+        }
+        let record = header(connection, invoice)?;
+        if amount(&record, "ih_carriage") != Decimal::ZERO {
+            report_line(
+                &mut output,
+                &report_row(&[
+                    (46, 12, "Carriage".into()),
+                    (72, 12, cr(&record["ih_carriage"], 12)),
+                    (
+                        95,
+                        1,
+                        if amount(&record, "ih_c_vat") == Decimal::ZERO {
+                            "0".into()
+                        } else {
+                            "1".into()
+                        },
+                    ),
+                ]),
+                1,
+            );
+        }
+    }
+    report_line(&mut output, "", 3);
+    report_line(
+        &mut output,
+        "                                    Goods    Discount  Prompt Pay    Carriage         Net         Vat       Gross",
+        2,
+    );
+    report_line(&mut output, "", 1);
+    for typ in ["Receipts", "Invoices", "Credit Notes"] {
+        let totals = &result["totals"][typ];
+        let mut cells = vec![(7, 6, "Total".into()), (13, 18, typ.into())];
+        for (index, key) in [
+            "goods",
+            "discount",
+            "promptPay",
+            "carriage",
+            "net",
+            "vat",
+            "gross",
+        ]
+        .iter()
+        .enumerate()
+        {
+            cells.push((31 + 12 * index, 12, cr(&totals[key], 12)));
+        }
+        report_line(&mut output, &report_row(&cells), 1);
+    }
+    if missing_customers {
+        report_line(&mut output, "Warning Record/s Missing In Sales File", 2);
+    }
+    report_line(
+        &mut output,
+        "V.A.T. Reconciliation       Receipts       Invoices   Credit Notes",
+        2,
+    );
+    report_line(&mut output, "", 1);
+    for vat in result["vat"].as_array().into_iter().flatten() {
+        report_line(
+            &mut output,
+            &report_row(&[
+                (0, 9, "Vat Code".into()),
+                (9, 1, vat["code"].to_string()),
+                (
+                    13,
+                    5,
+                    format!("{:5.2}", dec(vat["rate"].as_str().unwrap_or("0"))),
+                ),
+                (18, 5, "%".into()),
+                (23, 13, cr(&vat["receipts"], 13)),
+                (36, 15, cr(&vat["invoices"], 15)),
+                (51, 15, cr(&vat["creditNotes"], 15)),
+            ]),
+            1,
+        );
+    }
+    output.push('\n');
+    Ok(output)
+}
+fn posting_report_body(sys: &Record, result: &Value) -> String {
+    let mut output = String::new();
+    report_header(&mut output, sys, false);
+    for entry in result["entries"].as_array().into_iter().flatten() {
+        let invoice = entry["number"].as_i64().unwrap_or(0);
+        let parsed = NaiveDate::parse_from_str(entry["date"].as_str().unwrap_or(""), "%Y-%m-%d")
+            .unwrap_or(date(number(sys, "run_date")));
+        report_line(
+            &mut output,
+            &report_row(&[
+                (0, 9, format!("{invoice:8} ")),
+                (9, 11, parsed.format("%d/%m/%Y ").to_string()),
+                (20, 9, entry["customer"].as_str().unwrap_or("").into()),
+                (29, 25, entry["name"].as_str().unwrap_or("").into()),
+                (56, 9, entry["type"].as_str().unwrap_or("").into()),
+                (65, 12, cr(&entry["oldBalance"], 12)),
+                (77, 12, cr(&entry["newBalance"], 12)),
+                (96, 12, cr(&entry["net"], 12)),
+                (108, 12, cr(&entry["vat"], 12)),
+                (120, 12, cr(&entry["gross"], 12)),
+            ]),
+            1,
+        );
+    }
+    output
+}
+fn posting_report(sys: &Record, result: &Value, missing_customers: bool) -> String {
+    let mut output = posting_report_body(sys, result);
+    for (index, typ) in ["Receipts", "Invoices", "Credit Notes"].iter().enumerate() {
+        let totals = &result["totals"][typ];
+        report_line(
+            &mut output,
+            &report_row(&[
+                (11, 14, "Total  Posted".into()),
+                (25, 18, (*typ).into()),
+                (43, 13, cr(&totals["net"], 13)),
+                (56, 13, cr(&totals["vat"], 13)),
+                (69, 13, cr(&totals["gross"], 13)),
+            ]),
+            if index == 0 { 3 } else { 2 },
+        );
+    }
+    report_line(
+        &mut output,
+        &report_row(&[
+            (0, 43, "           Total  Amount Late Deductions".into()),
+            (43, 13, cr(&result["totals"]["lateDeductions"], 13)),
+        ]),
+        2,
+    );
+    report_line(
+        &mut output,
+        "                        Un-Applied Credits C/F",
+        3,
+    );
+    if missing_customers {
+        report_line(
+            &mut output,
+            "SL134 Warning Record/s missing in Sales File",
+            3,
+        );
+    }
+    output.push('\n');
+    output
+}
+fn print_line(output: &mut String, line: &str, advance: usize) {
+    output.push_str(&"\n".repeat(advance));
+    output.push_str(&format!("{line:102}"));
+}
+fn cell(line: &mut [u8], offset: usize, width: usize, value: &str) {
+    let bytes = value.as_bytes();
+    let count = width
+        .min(bytes.len())
+        .min(line.len().saturating_sub(offset));
+    line[offset..offset + count].copy_from_slice(&bytes[..count]);
+}
+fn row(cells: &[(usize, usize, String)]) -> String {
+    let mut line = vec![b' '; 102];
+    for (offset, width, value) in cells {
+        cell(&mut line, *offset, *width, value);
+    }
+    String::from_utf8(line).unwrap()
+}
+fn printed_amount(value: Decimal, width: usize) -> String {
+    if value == Decimal::ZERO {
+        " ".repeat(width)
+    } else {
+        format!("{:>width$}", money(value))
+    }
+}
+/// Print pending invoices after validating all stores needed by the run.
+pub fn print(data: &Path) -> Result<Value> {
+    let stores = Stores::open(
+        data,
+        &[
+            ("system", true),
+            ("invoice", true),
+            ("salesled", false),
+            ("delivery", false),
+            ("analysis", false),
+        ],
+    )?;
+    let connection = &stores.connection;
+    let mut sys = system(connection)?;
+    let mut output = String::new();
+    let mut results = vec![];
+    let mut discount_heading = true;
+    // A failed legacy read retains the preceding customer buffer, initially NUL-filled.
+    let mut account = Record::new();
+    put(&mut account, "sales_name", "\0".repeat(30));
+    put(&mut account, "sales_addr1", "\0".repeat(96));
+    for mut record in store::rows(
+        connection,
+        "SELECT * FROM invoice_header WHERE ih_status='P' ORDER BY ih_invoice,ih_letter",
+        &[],
+    )? {
+        let invoice = number(&record, "ih_invoice");
+        if let Some(found) = store::rows(
+            connection,
+            "SELECT * FROM salesled WHERE sales_key=?",
+            &[&customer(&record)],
+        )?
+        .pop()
+        {
+            account = found;
+        }
+        let detail = lines(connection, invoice)?;
+        let delivery = if number(&account, "delivery_tag") > 0 {
+            store::rows(
+                connection,
+                "SELECT * FROM delivery WHERE deliv_key_type='D' AND deliv_purchase_key=?",
+                &[&customer(&record)],
+            )?
+            .pop()
+        } else {
+            None
+        };
+        let title = match number(&record, "ih_type") {
+            1 => "Receipt",
+            4 => "Pro-Forma",
+            _ => "Invoice",
+        };
+        if !output.is_empty() {
+            output.push('\x0c');
+            output.push_str(&" ".repeat(102));
+        }
+        print_line(&mut output, &format!("  {title}"), 4);
+        print_line(&mut output, &format!("  {}", "=".repeat(title.len())), 1);
+        print_line(
+            &mut output,
+            if number(&record, "ih_type") == 4 {
+                "                                     This is not a VAT Invoice"
+            } else {
+                ""
+            },
+            2,
+        );
+        let clock = Utc::now().format("%H:%M").to_string();
+        print_line(
+            &mut output,
+            &format!(
+                "                         INVOICE                         Page 1 of 1 {} {clock}",
+                date(number(&record, "ih_date")).format("%d/%m/%Y")
+            ),
+            1,
+        );
+        print_line(
+            &mut output,
+            &format!(
+                "                                                                        Inv: {invoice:8}"
+            ),
+            2,
+        );
+        print_line(
+            &mut output,
+            &row(&[
+                (0, 31, text(&account, "sales_name").into()),
+                (
+                    35,
+                    30,
+                    delivery
+                        .as_ref()
+                        .map(|record| text(record, "deliv_name"))
+                        .unwrap_or("")
+                        .into(),
+                ),
+            ]),
+            1,
+        );
+        let delimiter = text(&sys, "sl_delim");
+        // UNSTRING reads the two padded PIC X(48) fields as one address group.
+        let address = format!(
+            "{:48}{:48}",
+            text(&account, "sales_addr1"),
+            text(&account, "sales_addr2")
+        );
+        let parts = address
+            .split(if delimiter.is_empty() {
+                "\\"
+            } else {
+                delimiter
+            })
+            .collect::<Vec<_>>();
+        let delivery_address = delivery
+            .as_ref()
+            .map(|record| {
+                format!(
+                    "{:48}{:48}",
+                    text(record, "deliv_addr1"),
+                    text(record, "deliv_addr2")
+                )
+            })
+            .unwrap_or_default();
+        let delivery_parts = delivery_address
+            .split(if delimiter.is_empty() {
+                "\\"
+            } else {
+                delimiter
+            })
+            .collect::<Vec<_>>();
+        for index in 0..5 {
+            let value = parts.get(index).copied().unwrap_or("");
+            let mut cells = vec![
+                (0, 31, value.to_string()),
+                (
+                    35,
+                    30,
+                    delivery_parts.get(index).copied().unwrap_or("").to_string(),
+                ),
+            ];
+            if index == 1 {
+                cells.push((70, 7, "Order:".into()));
+                cells.push((77, 11, text(&record, "ih_order").into()));
+            }
+            if index == 2 {
+                cells.push((70, 7, " Ref :".into()));
+                cells.push((77, 11, text(&record, "ih_ref").into()));
+            }
+            if index == 3 {
+                cells.push((70, 7, " A/C :".into()));
+                cells.push((77, 7, customer(&record)));
+            }
+            print_line(&mut output, &row(&cells), 1);
+        }
+        print_line(&mut output, "", 2);
+        print_line(
+            &mut output,
+            if discount_heading {
+                "Product Code  Item Description                 Qty      Cost  Disc       Net       Vat"
+            } else {
+                "Product Code  Item Description                 Qty      Cost             Net       Vat"
+            },
+            1,
+        );
+        let mut visible = vec![];
+        for line in &detail {
+            let discount = amount(line, "il_discount");
+            discount_heading = discount != Decimal::ZERO;
+            let printed = row(&[
+                (0, 13, text(line, "il_product").into()),
+                (14, 30, text(line, "il_description").into()),
+                (44, 6, format!("{:6}", number(line, "il_qty"))),
+                (50, 10, printed_amount(amount(line, "il_unit"), 10)),
+                (60, 6, printed_amount(discount, 6)),
+                (
+                    66,
+                    1,
+                    if discount != Decimal::ZERO {
+                        "%".into()
+                    } else {
+                        " ".into()
+                    },
+                ),
+                (67, 10, printed_amount(amount(line, "il_net"), 10)),
+                (77, 10, printed_amount(amount(line, "il_vat"), 10)),
+            ]);
+            print_line(&mut output, &printed, 1);
+            if discount == Decimal::ZERO && amount(line, "il_vat") != Decimal::ZERO {
+                visible.push(json!({"item":text(line,"il_product"),"description":text(line,"il_description"),"quantity":number(line,"il_qty"),"unitPrice":text(line,"il_unit"),"discount":null,"net":text(line,"il_net"),"vat":text(line,"il_vat")}));
+                visible.last_mut().unwrap()["description"] = json!(
+                    text(line, "il_description")
+                        .chars()
+                        .take(30)
+                        .collect::<String>()
+                        .trim_end()
+                );
+            }
+        }
+        let summary = |description: &str, terms: &str, days: i64, net: Decimal, vat: Decimal| {
+            row(&[
+                (0, 14, terms.into()),
+                (
+                    14,
+                    3,
+                    if days == 0 {
+                        "   ".into()
+                    } else {
+                        format!("{days:3}")
+                    },
+                ),
+                (41, 24, description.into()),
+                (65, 11, printed_amount(net, 11)),
+                (76, 11, printed_amount(vat, 11)),
+            ])
+        };
+        print_line(
+            &mut output,
+            &summary(
+                "",
+                "Credit Terms: ",
+                number(&record, "ih_days"),
+                amount(&record, "ih_net"),
+                amount(&record, "ih_vat"),
+            ),
+            27_usize.saturating_sub(detail.len()),
+        );
+        print_line(
+            &mut output,
+            &summary(
+                if amount(&record, "ih_deduct_amt") != Decimal::ZERO {
+                    "Late Payment Surcharge"
+                } else {
+                    ""
+                },
+                "",
+                0,
+                amount(&record, "ih_deduct_amt"),
+                Decimal::ZERO,
+            ),
+            1,
+        );
+        print_line(&mut output, "", 1);
+        print_line(
+            &mut output,
+            &summary(
+                "",
+                "",
+                0,
+                amount(&record, "ih_carriage"),
+                amount(&record, "ih_c_vat"),
+            ),
+            2,
+        );
+        let prompt_pay = number(&account, "sales_credit") != 0
+            && amount(&record, "ih_deduct_amt") != Decimal::ZERO;
+        print_line(
+            &mut output,
+            &row(&[
+                (
+                    14,
+                    16,
+                    if prompt_pay {
+                        "Prompt pay time:".into()
+                    } else {
+                        "".into()
+                    },
+                ),
+                (
+                    30,
+                    3,
+                    if prompt_pay && number(&record, "ih_deduct_days") != 0 {
+                        format!("{:3}", number(&record, "ih_deduct_days"))
+                    } else {
+                        "".into()
+                    },
+                ),
+            ]),
+            1,
+        );
+        print_line(
+            &mut output,
+            &row(&[
+                (13, 7, printed_amount(amount(&record, "ih_deduct_amt"), 7)),
+                (65, 11, printed_amount(net(&record), 11)),
+                (76, 11, printed_amount(vat(&record), 11)),
+            ]),
+            1,
+        );
+        print_line(
+            &mut output,
+            &row(&[
+                (65, 11, "Total Due: ".into()),
+                (
+                    76,
+                    11,
+                    format!("{:>11}", money(net(&record) + vat(&record))),
+                ),
+            ]),
+            2,
+        );
+        print_line(&mut output, "", 5);
+        results.push(json!({"invoice":invoice,"lines":visible,"order":text(&record,"ih_order"),"reference":text(&record,"ih_ref"),"account":customer(&record),"totalDue":money(net(&record)+vat(&record))}));
+        put(&mut record, "ih_status", "I");
+        put(&mut record, "ih_status_l", "L");
+        store::insert(connection, "invoice_header", &record)?;
+    }
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    put(&mut sys, "first_sl_inv", 0);
+    store::insert(connection, "system", &sys)?;
+    finish_with_print(
+        stores,
+        data,
+        "prt-2",
+        output.strip_suffix('\n').unwrap_or(&output),
+        &output,
+    )?;
+    Ok(json!({"invoices":results}))
+}
+
+// Legacy flushes report bodies before updating the stores, and closes the report
+// afterwards. Keep that crash-visible body, but restore the old file on refusal.
+pub(crate) fn finish_with_print(
+    stores: Stores,
+    data: &Path,
+    name: &str,
+    body: &str,
+    completed: &str,
+) -> Result<()> {
+    let destination = data.join(name);
+    let preview = data.join(format!("{name}.body.tmp"));
+    let pending = data.join(format!("{name}.complete.tmp"));
+    let backup = data.join(format!("{name}.previous.tmp"));
+    std::fs::write(&preview, body)?;
+    std::fs::write(&pending, completed)?;
+    let previous = match std::fs::rename(&destination, &backup) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if let Err(error) = std::fs::rename(&preview, &destination) {
+        if previous {
+            std::fs::rename(&backup, &destination)?;
+        }
+        return Err(error.into());
+    }
+    if let Err(error) = stores.finish() {
+        if previous {
+            std::fs::rename(&backup, &destination)?;
+        } else {
+            std::fs::remove_file(&destination)?;
+        }
+        return Err(error);
+    }
+    std::fs::rename(&pending, &destination)?;
+    if previous {
+        let _ = std::fs::remove_file(backup);
+    }
+    Ok(())
 }
